@@ -33,6 +33,7 @@ export interface CurrentPrediction extends Prediction {
 }
 
 export interface CurrentPredictionsResponse extends ModelIdentity {
+  snapshot_state?: "available" | "retained";
   source_watermark: string;
   prediction_generated_at: string;
   source_age_seconds: number;

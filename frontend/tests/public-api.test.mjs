@@ -71,23 +71,31 @@ test('production adapter uses only allowlisted anonymous GETs and no private hea
     await assert.rejects(publicGet('/predictions/current'),PublicApiError);
   } finally {globalThis.fetch=previous;}
 });
-test('bounded wake retry recovers, terminal errors never activate mock data', async () => {
-  const oldFetch=globalThis.fetch, oldTimer=globalThis.setTimeout, oldClear=globalThis.clearTimeout;
-  let attempts=0; const stages=[];
-  globalThis.setTimeout=(fn, ms)=>{ if (ms!==15000) queueMicrotask(fn); return 0; };
-  globalThis.clearTimeout=()=>{};
+test('single bounded request fails safely on 503 without retry, and later explicit read recovers', async () => {
+  const oldFetch=globalThis.fetch;let attempts=0;
   try {
-    globalThis.fetch=async()=>++attempts<3 ? new Response('',{status:503}) : Response.json(payload);
-    assert.equal((await publicGet('/public/predictions/current',undefined,(message)=>stages.push(message))).rows,1);
-    assert.equal(attempts,3); assert.equal(stages.length,3);
-    attempts=0;globalThis.fetch=async()=>{attempts++;throw new Error('PRIVATE RAW NETWORK ERROR');};
-    await assert.rejects(api.getCurrentPredictions(), error=>error.message==='unavailable');
-    assert.equal(attempts,4);
-    attempts=0;globalThis.fetch=async()=>{attempts++;return new Response('PRIVATE BODY',{status:401});};
-    await assert.rejects(api.getCurrentPredictions(),error=>error.message==='response');
+    globalThis.fetch=async()=>{attempts++;return new Response('',{status:503});};
+    await assert.rejects(publicGet('/public/predictions/current'),e=>e.kind==='unavailable');
     assert.equal(attempts,1);
-  } finally {globalThis.fetch=oldFetch;globalThis.setTimeout=oldTimer;globalThis.clearTimeout=oldClear;}
+    globalThis.fetch=async()=>{attempts++;return Response.json(payload);};
+    assert.equal((await publicGet('/public/predictions/current')).rows,1);assert.equal(attempts,2);
+    globalThis.fetch=async()=>{throw new Error('PRIVATE RAW NETWORK ERROR');};
+    await assert.rejects(api.getCurrentPredictions(),e=>e.message==='unavailable');
+    globalThis.fetch=async()=>new Response('PRIVATE BODY',{status:401});
+    await assert.rejects(api.getCurrentPredictions(),e=>e.message==='response');
+  } finally {globalThis.fetch=oldFetch;}
 });
+test('identical in-flight reads share one request and use bounded scoring timeout',async()=>{
+ const oldFetch=globalThis.fetch,oldTimer=globalThis.setTimeout,oldClear=globalThis.clearTimeout;
+ let finish,calls=0;const timeouts=[];
+ globalThis.setTimeout=(fn,ms)=>{timeouts.push(ms);return 0;};globalThis.clearTimeout=()=>{};
+ globalThis.fetch=()=>{calls++;return new Promise(resolve=>{finish=resolve;});};
+ try{
+  const a=publicGet('/public/summary'),b=publicGet('/public/summary');assert.equal(calls,1);
+  finish(Response.json({ok:true}));assert.deepEqual(await a,await b);assert.deepEqual(timeouts,[135000]);
+ }finally{globalThis.fetch=oldFetch;globalThis.setTimeout=oldTimer;globalThis.clearTimeout=oldClear;}
+});
+
 test('production graph contains neither fixture imports nor private paths/hardcoded geography', () => {
   const apiCode=readFileSync('src/api/client.ts','utf8');
   assert.doesNotMatch(apiCode,/mockData|demoData|RMI_SERVICE_API_KEY|\/model\/info|\/predictions\/current\/persist/);
@@ -158,4 +166,12 @@ test('route geometry uses only a verified static join and creates no vehicle mar
   assert.match(code,/api.getRouteMap\(routeId,trip\)/);
   assert.match(code,/L\.polyline\(geometry/);
   assert.doesNotMatch(code,/L\.polyline\(stops|const vehMarker|offsetLat|offsetLon/);
+});
+
+
+test('unknown backend snapshot provenance is rejected rather than advertised as current',async()=>{
+ const oldFetch=globalThis.fetch;
+ try{globalThis.fetch=async()=>Response.json({snapshot_state:'untrusted',coverage:'current_scoring_population'});
+ await assert.rejects(api.getSummary(),e=>e.kind==='response');}
+ finally{globalThis.fetch=oldFetch;}
 });

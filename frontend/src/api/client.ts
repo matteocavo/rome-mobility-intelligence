@@ -12,46 +12,55 @@ const MAX_RESPONSE_BYTES = 256000;
 export class PublicApiError extends Error {
   constructor(readonly kind: 'unavailable' | 'response' | 'query') { super(kind); }
 }
-const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+// Coalesce identical reads across widgets. No retry loop: one bounded SQL refresh
+// may outlive a short browser timeout, so never launch another automatically.
+const inFlight = new Map<string, Promise<any>>();
+export function publicGet(path: string, query = new URLSearchParams(),
+  progress?: (message: string, seconds: number) => void, noRetry = false): Promise<any> {
+  const key = path + '?' + query.toString();
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+  const request = publicRead(path, query, progress, noRetry).finally(() => inFlight.delete(key));
+  inFlight.set(key, request);
+  return request;
+}
 
-export async function publicGet(path: string, query = new URLSearchParams(),
+async function publicRead(path: string, query = new URLSearchParams(),
   progress?: (message: string, seconds: number) => void, noRetry = false): Promise<any> {
   if (!ROUTES.has(path)) throw new PublicApiError('query');
   const start = Date.now();
-  for (let attempt = 0; attempt < (noRetry ? 1 : 4); attempt++) {
-    const elapsed = Math.round((Date.now() - start) / 1000);
-    progress?.(elapsed < 30 ? 'Waking data service…' : 'Connecting to the latest mobility data…', elapsed);
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), noRetry ? 45000 : 15000);
-    try {
-      const response = await fetch(`${BASE_URL}${path}${query.size ? '?' + query : ''}`, {
-        method: 'GET', credentials: 'omit', redirect: 'error', signal: controller.signal,
-        headers: { Accept: 'application/json' },
-      });
-      if (!response.ok) {
-        if (![429, 502, 503, 504].includes(response.status)) throw new PublicApiError('response');
-      } else {
-        if (!response.headers.get('content-type')?.includes('application/json')) throw new PublicApiError('response');
-        const reader = response.body?.getReader();
-        if (!reader) throw new PublicApiError('response');
-        const chunks: Uint8Array[] = []; let size = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          size += value.byteLength;
-          if (size > MAX_RESPONSE_BYTES) { await reader.cancel(); throw new PublicApiError('response'); }
-          chunks.push(value);
-        }
-        const raw = new Uint8Array(size); let offset = 0;
-        for (const chunk of chunks) { raw.set(chunk, offset); offset += chunk.byteLength; }
-        return JSON.parse(new TextDecoder().decode(raw));
+  const elapsed = Math.round((Date.now() - start) / 1000);
+  progress?.(elapsed < 30 ? 'Waking data service…' : 'Connecting to the latest mobility data…', elapsed);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), noRetry ? 45000 : path.includes('/current') || path === '/public/summary' ? 135000 : 15000);
+  try {
+    const response = await fetch(`${BASE_URL}${path}${query.size ? '?' + query : ''}`, {
+      method: 'GET', credentials: 'omit', redirect: 'error', signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!response.ok) {
+      if (![429, 502, 503, 504].includes(response.status)) throw new PublicApiError('response');
+    } else {
+      if (!response.headers.get('content-type')?.includes('application/json')) throw new PublicApiError('response');
+      const reader = response.body?.getReader();
+      if (!reader) throw new PublicApiError('response');
+      const chunks: Uint8Array[] = []; let size = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_RESPONSE_BYTES) { await reader.cancel(); throw new PublicApiError('response'); }
+        chunks.push(value);
       }
-    } catch (error) {
-      if (error instanceof PublicApiError) throw error;
-      // Fixed classification only; never expose raw body/network diagnostics.
-    } finally { clearTimeout(timeout); }
-    if (!noRetry && attempt < 3) await pause((attempt + 1) * 10000);
-  }
+      const raw = new Uint8Array(size); let offset = 0;
+      for (const chunk of chunks) { raw.set(chunk, offset); offset += chunk.byteLength; }
+      return JSON.parse(new TextDecoder().decode(raw));
+    }
+  } catch (error) {
+    if (error instanceof PublicApiError) throw error;
+    // Fixed classification only; never expose raw body/network diagnostics.
+  } finally { clearTimeout(timeout); }
+
   throw new PublicApiError('unavailable');
 }
 const optionalText = (v: unknown) => typeof v === 'string' && v.length <= 512 ? v : undefined;
@@ -122,20 +131,21 @@ export const api = {
   },
   async getSummary(progress?: (message:string,seconds:number)=>void) {
     const value = await publicGet('/public/summary',undefined,progress);
-    if (value?.coverage !== 'current_scoring_population' || !Number.isInteger(value.scored_count) || value.scored_count < 0 ||
+    if ((value?.snapshot_state!==undefined && !['available','retained'].includes(value.snapshot_state)) || value?.coverage !== 'current_scoring_population' || !Number.isInteger(value.scored_count) || value.scored_count < 0 ||
         !Number.isInteger(value.route_count) || value.route_count < 0 || !value.observed_delay_distribution ||
         ['early','minor','moderate','major','critical'].some(key => !Number.isInteger(value.observed_delay_distribution[key]) || value.observed_delay_distribution[key] < 0)) throw new PublicApiError('response');
     return value;
   },
   async getCurrentPredictions(limit = 20, _forceMock = false,
     progress?: (message: string, seconds: number) => void, params: PageParams = {})
-    : Promise<{data: CurrentPredictionsResponse; isFallback: boolean; pagination: PageInfo}> {
+    : Promise<{data: CurrentPredictionsResponse; raw: any; isFallback: boolean; pagination: PageInfo}> {
     if (![10,20,50].includes(limit)) throw new PublicApiError('query');
     const raw=await publicGet('/public/predictions/current',queryFor({page_size:limit as 10|20|50,...params}),progress);
+    if(raw.snapshot_state!==undefined && !['available','retained'].includes(raw.snapshot_state))throw new PublicApiError('response');
     const page=pagination(raw);
     const predictions=parseRows({...raw,predictions:raw.items});
-    return {isFallback:false,pagination:page,data:{
-      model_version:'',feature_contract_hash:'',threshold:predictions[0]?.threshold ?? .35,
+    return {raw,isFallback:false,pagination:page,data:{
+      snapshot_state:raw.snapshot_state ?? 'available',model_version:'',feature_contract_hash:'',threshold:predictions[0]?.threshold ?? .35,
       source_watermark:raw.source_watermark ?? '',prediction_generated_at:raw.population_generated_at ?? raw.query_generated_at,
       source_age_seconds:optionalNumber(raw.source_age_seconds) ?? NaN,rows:predictions.length,predictions,
     }};

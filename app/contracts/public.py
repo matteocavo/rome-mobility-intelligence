@@ -82,6 +82,7 @@ class HourlyBucket(ClosedSchema):
 
 
 class PredictionAggregate(ClosedSchema):
+    snapshot_state: Literal["available", "retained"] = "available"
     """Aggregates over the full filtered population, never over a visible page."""
 
     coverage: Literal["current_scoring_population", "persisted_prediction_history"]
@@ -113,6 +114,7 @@ def probability_bins(counts):
 
 
 class PredictionPage(ClosedSchema):
+    snapshot_state: Literal["available", "retained"] = "available"
     coverage: Literal["current_scoring_population", "persisted_prediction_history"]
     total: int = Field(ge=0)
     page: int = Field(ge=1)

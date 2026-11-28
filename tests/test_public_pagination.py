@@ -55,25 +55,27 @@ def test_search_filters_full_population_before_page_slice():
     assert major.total == 65 and all(item.predicted_major_delay for item in major.items)
 
 
-def test_cached_whole_population_failure_never_returns_partial_old_page():
+def test_failed_refresh_retains_complete_validated_snapshot_with_original_times():
     service, _, repository = population()
-    service.summary()
+    before = service.page(PageQuery())
     service._expires = 0
     repository.population.side_effect = DataAccessError("PRIVATE")
-    with pytest.raises(DataAccessError):
-        service.page(PageQuery())
-    with pytest.raises(DataAccessError):
-        service.page(PageQuery())
+    for _ in range(2):
+        after = service.page(PageQuery())
+        assert after.items == before.items
+        assert after.source_watermark == before.source_watermark
+        assert after.population_generated_at == before.population_generated_at
+        assert after.snapshot_state == "retained"
+        assert service.summary().snapshot_state == "retained"
     assert repository.population.call_count == 2
 
 
-def test_retired_cache_is_released_before_loading_replacement():
+def test_previous_population_survives_during_replacement_then_is_released():
     class WeakRows(list):
         pass
 
     service, _, repository = population()
     service.summary()
-    # A weak-referenceable list proves object lifetime, not an unreliable RSS guess.
     service._rows = WeakRows(service._rows)
     service._snapshot = (service._rows, service._summary, service._expires)
     retired = ref(service._rows)
@@ -81,11 +83,14 @@ def test_retired_cache_is_released_before_loading_replacement():
     source = repository.population.return_value
 
     def reload():
-        assert retired() is None, "Expired rows must not overlap the next source DataFrame"
+        assert retired() is not None
+        concurrent = service.page(PageQuery())
+        assert concurrent.snapshot_state == "retained" and concurrent.total == 101
         return source
 
     repository.population.side_effect = reload
-    assert service.summary().scored_count == 101
+    assert service.summary().snapshot_state == "available"
+    assert retired() is None
 
 
 def test_replacement_does_not_mutate_snapshot_owned_by_an_existing_reader():
@@ -212,3 +217,45 @@ def test_chunking_preserves_model_probabilities_exactly(bundle, bundle_trust):
         ]
     )
     np.testing.assert_array_equal(complete, chunked)
+
+
+def test_cold_start_failure_does_not_invent_a_population():
+    service, _, repository = population()
+    repository.population.side_effect = DataAccessError("quota exhausted")
+    for _ in range(2):
+        with pytest.raises(DataAccessError):
+            service.summary()
+    repository.population.assert_called_once()
+
+
+def test_retained_snapshot_expires_fail_closed_and_recovers_after_backoff():
+    from datetime import timedelta
+
+    service, _, repository = population()
+    service.summary()
+    service._expires = 0
+    old = service._snapshot
+    service._snapshot = (
+        old[0],
+        old[1].model_copy(
+            update={"source_watermark": datetime.now(timezone.utc) - timedelta(days=2)}
+        ),
+        old[2],
+    )
+    repository.population.side_effect = DataAccessError("quota exhausted")
+    with pytest.raises(DataAccessError):
+        service.summary()
+    repository.population.side_effect = None
+    service._failed_until = 0
+    assert service.summary().snapshot_state == "available"
+    assert repository.population.call_count == 3
+
+
+def test_contract_failure_never_publishes_partial_replacement():
+    service, model, repository = population()
+    before = service.page(PageQuery())
+    service._expires = 0
+    model.predict_proba.return_value = [float("nan")] * 101
+    after = service.page(PageQuery())
+    assert after.items == before.items and after.snapshot_state == "retained"
+    repository.population.assert_called_with()

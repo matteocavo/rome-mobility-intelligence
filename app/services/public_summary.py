@@ -17,6 +17,7 @@ class RouteRisk(ClosedSchema):
 
 
 class NetworkSummary(ClosedSchema):
+    snapshot_state: Literal["available", "retained"] = "available"
     status: Literal["ok", "no_data"] = "ok"
     coverage: str = "current_scoring_population"
     query_generated_at: datetime
