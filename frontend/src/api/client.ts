@@ -29,13 +29,17 @@ export function publicGet(path: string, query = new URLSearchParams(),
 // instance spins up, and only on the two scoring-owned routes. 429 and network
 // errors/timeouts are never retried: a timed-out refresh may still be running.
 const RETRY_DELAY_MS = 10000;
+const HISTORY_RETRY_DELAY_MS = 1500;
+const RETRY_PATHS = new Set(['/public/summary', '/public/predictions/current', '/public/predictions/history', '/public/predictions/history/aggregate']);
 async function readWithSingleRetry(path: string, query: URLSearchParams,
   progress?: (message: string, seconds: number) => void, noRetry = false): Promise<any> {
   try { return await publicRead(path, query, progress, noRetry); }
   catch (error) {
     if (noRetry || !(error instanceof PublicApiError) || !error.transient ||
-        (path !== '/public/summary' && path !== '/public/predictions/current')) throw error;
-    await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+        !RETRY_PATHS.has(path)) throw error;
+    // History routes share a single server-side read slot: a short pause lets the
+    // colliding read finish, so 1.5 s is enough there.
+    await new Promise(resolve => setTimeout(resolve, path.includes('/history') ? HISTORY_RETRY_DELAY_MS : RETRY_DELAY_MS));
     return publicRead(path, query, progress, true);
   }
 }

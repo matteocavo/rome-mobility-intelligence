@@ -37,7 +37,6 @@ export const Header: React.FC<HeaderProps> = ({
   isFallback,
   backendOnline = false,
   apiReachable,
-  scoringState,
   dataStatus = 'UNAVAILABLE',
   unavailable,
   degraded = false,
@@ -58,9 +57,6 @@ export const Header: React.FC<HeaderProps> = ({
     ? 'bg-[#8E001C]' : degraded ? 'bg-[#FFB300]' : isConnected ? 'bg-[#10B981]' : 'bg-[#FFB300]';
   const freshnessLabel = t.status.freshnessLabels[dataStatus];
   const statusBadges = <>
-    {scoringState && <span role="status" className="rounded border border-[#E5E7EB] px-1.5 py-0.5 text-[11px]">
-      {language==='it' ? ({updating:'Scoring in aggiornamento',available:'Scoring disponibile',unavailable:'Scoring non disponibile'}[scoringState]) : ({updating:'Scoring updating',available:'Scoring available',unavailable:'Scoring unavailable'}[scoringState])}
-    </span>}
     <span role="status" aria-label={`${t.status.connection}: ${statusLabel}`}
       className="flex min-w-0 items-center gap-1.5 rounded border border-[#E5E7EB] bg-[#F8F9FA] px-2 py-0.5 text-[11px] font-medium text-[#4B5563]">
       <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDot}`} />

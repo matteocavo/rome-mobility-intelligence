@@ -131,7 +131,7 @@ for (const language of ['it','en']) {
       apiReachable:true,backendOnline:false,isChecking:true,isWaking:true,scoringState:'updating',dataStatus:'STALE',
     })));
     assert.ok(html.includes(translations[language].status.connected));
-    assert.ok(html.includes(language==='it'?'Scoring in aggiornamento':'Scoring updating'));
+    assert.ok(!/Scoring (in aggiornamento|disponibile|non disponibile|updating|available|unavailable)/.test(html));
     assert.ok(html.includes(translations[language].status.freshnessLabels.STALE));
   });
 }

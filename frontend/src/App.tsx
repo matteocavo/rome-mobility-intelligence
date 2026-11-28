@@ -165,17 +165,29 @@ export function App() {
     const generation=++historyGeneration.current;
     if (!background) { setHistoryLoading(true); setHistoryError(false); setHistoryAggregate(null); }
 
-    const aggregateRequest=api.getHistoryAggregate(params).then(
-      value=>{if(generation===historyGeneration.current)setHistoryAggregate(value);},
-      ()=>{if(!background && generation===historyGeneration.current)setHistoryAggregate(null);},
-    );
+    // Sequential on purpose: the backend serves one history read at a time, so a
+    // parallel aggregate would make one of the two calls collide with a 503.
+    let pageOk=false;
     try {
       const response=await api.getHistory(params);
       if(generation!==historyGeneration.current)return;
-      setHistorySource('API');setHistoryRecords(response.data.predictions);setHistoryPageInfo(response.pagination);setHistoryOk(true);
-    } catch { if(generation===historyGeneration.current){ if(!background){setHistoryRecords([]);setHistoryPageInfo(emptyPage);setHistoryError(true);} else {setHistoryError(false);} setHistorySource(previous=>previous?'LKG':null);setHistoryOk(false); } }
-    finally { if(generation===historyGeneration.current)setHistoryLoading(false); }
-    await aggregateRequest;
+      setHistorySource('API');setHistoryRecords(response.data.predictions);setHistoryPageInfo(response.pagination);setHistoryOk(true);setHistoryError(false);pageOk=true;
+    } catch {
+      if(generation===historyGeneration.current){
+        // A failed page is never rendered as an empty archive, also in background mode.
+        setHistoryError(true);
+        if(!background){setHistoryRecords([]);setHistoryPageInfo(emptyPage);}
+        setHistorySource(previous=>previous?'LKG':null);setHistoryOk(false);
+      }
+    }
+    if(generation!==historyGeneration.current)return;
+    try {
+      const value=await api.getHistoryAggregate(params);
+      if(generation===historyGeneration.current)setHistoryAggregate(value);
+    } catch {
+      // Partial success: rows stay visible; only the timeline is dropped.
+      if(generation===historyGeneration.current&&(!background||!pageOk))setHistoryAggregate(null);
+    } finally { if(generation===historyGeneration.current)setHistoryLoading(false); }
   },[]);
   const changeCurrent=useCallback((patch:PageParams)=>{
     currentParams.current={...currentParams.current,...patch};
