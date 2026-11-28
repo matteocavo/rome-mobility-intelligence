@@ -24,12 +24,12 @@ import { validateSnapshot, sourceAgeSeconds as computeSourceAge } from './api/sn
 import { classifyFreshness, nextFreshnessCheck, type DataSource } from './api/freshness.js';
 import { DOCUMENTED_MODEL_INFO } from './api/modelInfo';
 // @ts-ignore
-import { browserSnapshot, rememberSnapshot } from './api/snapshotStore.js';
+import { browserSnapshot, rememberSnapshot, chooseSnapshot } from './api/snapshotStore.js';
 import bundledSnapshotRaw from './data/snapshot.json';
 import { Language, translations } from './i18n/translations';
 
-const savedSnapshot = browserSnapshot();
-const initialSnapshot = savedSnapshot ?? validateSnapshot(bundledSnapshotRaw);
+const bootSnapshot = chooseSnapshot(browserSnapshot(), validateSnapshot(bundledSnapshotRaw));
+const initialSnapshot = bootSnapshot.snapshot;
 
 function initialCurrentPredictions(): CurrentPrediction[] {
   if (!initialSnapshot) return [];
@@ -65,7 +65,7 @@ export function App() {
   const [sourceAgeSeconds, setSourceAgeSeconds] = useState<number>(initialSnapshot?.summary?.source_age_seconds ?? NaN);
   const [error, setError] = useState(false);
   const [networkSummary, setNetworkSummary] = useState<any>(initialSnapshot?.summary ?? null);
-  const [snapshotOrigin, setSnapshotOrigin] = useState<'API'|'browser'|'backend'|'bundled'|'memory'>(savedSnapshot ? 'browser' : 'bundled');
+  const [snapshotOrigin, setSnapshotOrigin] = useState<'API'|'browser'|'backend'|'bundled'|'memory'>(bootSnapshot.origin);
   const scoringBusy = useRef(false);
   const mounted = useRef(false);
   const [dataSource, setDataSource] = useState<DataSource>(initialSnapshot ? 'LKG' : null);
@@ -137,7 +137,7 @@ export function App() {
       if ((response.pagination.total > 0 || (response.data.source_watermark ?? '') !== '') && classifyFreshness({ watermark: response.data.source_watermark,
         source: 'API', receivedAt: acquiredAt }).status === 'UNAVAILABLE') throw new Error('Invalid source timestamp');
       if(response.data.source_watermark!==networkWatermark.current || response.data.prediction_generated_at!==networkGenerated.current){
-        const summary=await api.getSummary();
+        const summary=response.summary ?? await api.getSummary();
         if(generation!==currentGeneration.current)return false;
         if(response.data.source_watermark!==summary.source_watermark || response.data.prediction_generated_at!==summary.query_generated_at)throw new Error('Inconsistent current population');
         networkWatermark.current=summary.source_watermark;networkGenerated.current=summary.query_generated_at;
@@ -198,11 +198,12 @@ export function App() {
     try {
       // Summary owns the refresh; request the page after it to avoid competing
       // refreshes and transient 503s on an initially empty population.
-      const summary=await api.getSummary((message,seconds)=>{if(active())setWakingMessage(
+      let summary=await api.getSummary((message,seconds)=>{if(active())setWakingMessage(
         language==='it'?`Connessione agli ultimi dati disponibili… (${seconds}s)`:`${message} (${seconds}s)`
       );});
       const response=await api.getCurrentPredictions(params.page_size??20,false,undefined,params);
       if(!active())return;
+      summary=response.summary ?? summary;
       if(response.data.source_watermark!==summary.source_watermark ||
         response.data.prediction_generated_at!==summary.query_generated_at)throw new Error('Inconsistent current population');
       const acquiredAt = new Date().toISOString();
@@ -281,6 +282,7 @@ export function App() {
         {networkSummary && <div role="status" className="rounded-xl border border-[#E5E7EB] bg-white p-3 text-sm text-[#4B5563]">
           {language==='it' ? ({API:'Dati API validati',memory:'Snapshot conservato in questa pagina',browser:'Snapshot conservato nel browser',backend:'Snapshot conservato dal backend',bundled:'Snapshot LKG distribuito'}[snapshotOrigin]) : ({API:'Validated API data',memory:'Snapshot retained in this page',browser:'Browser-retained snapshot',backend:'Backend-retained snapshot',bundled:'Bundled LKG snapshot'}[snapshotOrigin])}
           {' · '}{language==='it' ? (currentLoading || isRefreshing ? 'Consultabile subito; aggiornamento scoring in corso. I timestamp del feed restano invariati.' : 'Freschezza riferita al feed sorgente, non alla connessione API.') : (currentLoading || isRefreshing ? 'Available now; scoring update in progress. Source timestamps remain unchanged.' : 'Freshness refers to the source feed, not API connectivity.')}
+          {error && <p>{language==='it' ? 'Aggiornamento non riuscito. Il pulsante Aggiorna esegue un solo nuovo tentativo; nessun retry automatico.' : 'Update failed. The Refresh button makes one new attempt; there is no automatic retry.'}</p>}
         </div>}
 
         {error && !initialSnapshot && <div role="alert" className="bg-white border border-[#8E001C] rounded-xl p-4">

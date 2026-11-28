@@ -319,3 +319,14 @@ test('filters queued during scoring wait execute once after the active read comp
   assert.deepEqual(queries,['','latest']);assert.equal(app.views.Header.scoringState,'available');
  }finally{await app.close();}
 });
+
+
+test('snapshot change between summary and page uses page-bound summary without a retry',async()=>{
+ let summaries=0,pages=0;const next='2026-10-29T07:00:00Z';
+ const app=await mount(bundle,api({getSummary:async()=>{summaries++;return summary(2);},getCurrentPredictions:async()=>{
+   pages++;const r=current(3);r.data.source_watermark=next;r.data.prediction_generated_at=next;
+   r.summary={...summary(3),source_watermark:next,query_generated_at:next};return r;
+ }}));
+ try{assert.equal(app.views.HeroOverview.predictionCount,3);assert.equal(app.views.HeroOverview.sourceWatermark,next);assert.equal(app.views.HeroOverview.dataSource,'API');assert.equal(summaries,1);assert.equal(pages,1);}
+ finally{await app.close();}
+});

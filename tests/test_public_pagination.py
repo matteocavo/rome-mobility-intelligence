@@ -70,7 +70,7 @@ def test_failed_refresh_retains_complete_validated_snapshot_with_original_times(
     assert repository.population.call_count == 2
 
 
-def test_previous_population_survives_during_replacement_then_is_released():
+def test_full_population_is_released_before_replacement_only_default_page_is_retained():
     class WeakRows(list):
         pass
 
@@ -83,7 +83,7 @@ def test_previous_population_survives_during_replacement_then_is_released():
     source = repository.population.return_value
 
     def reload():
-        assert retired() is not None
+        assert retired() is None
         concurrent = service.page(PageQuery())
         assert concurrent.snapshot_state == "retained" and concurrent.total == 101
         return source
@@ -259,3 +259,87 @@ def test_contract_failure_never_publishes_partial_replacement():
     after = service.page(PageQuery())
     assert after.items == before.items and after.snapshot_state == "retained"
     repository.population.assert_called_with()
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"page": 2},
+        {"page_size": 10},
+        {"sort": "delay_desc"},
+        {"route": "557"},
+        {"query": "557"},
+        {"risk_class": "major"},
+        {"mode": "bus"},
+    ],
+)
+def test_compact_retained_never_claims_filtered_or_full_population_support(params):
+    service, _, repository = population()
+    before = service.page(PageQuery())
+    service._expires = 0
+    repository.population.side_effect = DataAccessError("quota")
+    with pytest.raises(DataAccessError, match="default first page"):
+        service.page(PageQuery(**params))
+    with pytest.raises(DataAccessError, match="aggregates unavailable"):
+        service.aggregate(PageQuery())
+    result = service.page(PageQuery())
+    assert result.total == before.total and result.total == 101
+    assert result.items == before.items and len(result.items) == 20
+    assert result.total_pages == before.total_pages
+    assert len(service._retained_cache.rows) == 20 and service._snapshot is None
+    assert repository.population.call_count == 2
+
+
+def test_concurrent_readers_use_compact_retained_without_starting_another_refresh():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    service, _, repository = population()
+    before = service.page(PageQuery())
+    started, release = Event(), Event()
+    source = repository.population.return_value
+
+    def slow():
+        started.set()
+        assert release.wait(5)
+        return source
+
+    service._expires = 0
+    repository.population.side_effect = slow
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        refreshing = pool.submit(service.summary)
+        assert started.wait(5)
+        try:
+            replies = list(pool.map(lambda _: service.page(PageQuery()), range(8)))
+            assert all(r.snapshot_state == "retained" and r.items == before.items for r in replies)
+            assert service._snapshot is None and service._rows == []
+            assert repository.population.call_count == 2
+        finally:
+            release.set()
+        assert refreshing.result().snapshot_state == "available"
+
+
+def test_page_embeds_summary_from_same_population_even_if_snapshot_changed_after_summary():
+    service, _, repository = population()
+    old = service.summary()
+    service._expires = 0
+    repository.population.return_value["feed_timestamp"] += 60
+    page = service.page(PageQuery())
+    assert page.source_watermark != old.source_watermark
+    assert page.population_summary["source_watermark"] == page.source_watermark.isoformat().replace(
+        "+00:00", "Z"
+    )
+    assert page.population_summary[
+        "query_generated_at"
+    ] == page.population_generated_at.isoformat().replace("+00:00", "Z")
+    assert page.population_summary["scored_count"] == page.total
+    assert repository.population.call_count == 2
+
+
+def test_aggregate_docstring_is_preserved():
+    from app.contracts.public import PredictionAggregate
+
+    assert (
+        PredictionAggregate.__doc__
+        == "Aggregates over the full filtered population, never over a visible page."
+    )

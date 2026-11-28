@@ -2,6 +2,7 @@ import { validateSnapshot } from './snapshotSchema.js';
 export const SNAPSHOT_KEY = 'rmi.public.snapshot.v1';
 export const MAX_SNAPSHOT_BYTES = 256000;
 export const MAX_SNAPSHOT_AGE_MS = 86400000;
+export const CLOCK_SKEW_MS = 300000;
 const pick = (value, keys) => Object.fromEntries(keys.filter(k => value[k] !== undefined).map(k => [k, value[k]]));
 const rowKeys = 'observation_id route_id route_type route_short_name stop_id stop_name stop_sequence target_next_stop_id trip_id vehicle_id stop_lat stop_lon vehicle_lat vehicle_lon observed_current_delay_seconds major_delay_probability predicted_major_delay threshold source_watermark prediction_generated_at'.split(' ');
 const summaryKeys = 'status coverage query_generated_at source_watermark source_age_seconds scored_count route_count observed_delay_count median_observed_delay_seconds p90_observed_delay_seconds observed_delay_distribution critical_routes major_delay_count major_delay_rate risk_status snapshot_state'.split(' ');
@@ -26,8 +27,8 @@ export function safeSnapshot(summary, current, capturedAt = new Date().toISOStri
     cleanCurrent.items = current.items.map(r => pick(r, rowKeys));
     const raw = {version:1,capturedAt,summary:cleanSummary,current:cleanCurrent};
     const valid = validateSnapshot(raw);
-    if (!valid || Date.parse(capturedAt) < Date.parse(summary.query_generated_at) ||
-        Date.parse(capturedAt) < Date.parse(summary.source_watermark)) return null;
+    if (!valid || Date.parse(capturedAt) + CLOCK_SKEW_MS < Date.parse(summary.query_generated_at) ||
+        Date.parse(capturedAt) + CLOCK_SKEW_MS < Date.parse(summary.source_watermark)) return null;
     return valid;
   } catch { return null; }
 }
@@ -38,7 +39,7 @@ export function readSnapshot(storage, now = Date.now()) {
     const raw = JSON.parse(text);
     const valid = safeSnapshot(raw.summary, raw.current, raw.capturedAt);
     if (!valid || ![valid.capturedAt, valid.summary.source_watermark].every(t => {
-      const age = now - Date.parse(t); return age >= 0 && age <= MAX_SNAPSHOT_AGE_MS;
+      const age = now - Date.parse(t); return age >= -CLOCK_SKEW_MS && age <= MAX_SNAPSHOT_AGE_MS;
     })) return null;
     return valid;
   } catch { return null; }
@@ -58,4 +59,12 @@ export function browserSnapshot() {
 }
 export function rememberSnapshot(summary,current,capturedAt) {
   try { return writeSnapshot(window.localStorage,summary,current,capturedAt); } catch { return false; }
+}
+
+export function chooseSnapshot(saved, bundled) {
+  if (!saved) return {snapshot:bundled,origin:'bundled'};
+  if (!bundled || Date.parse(saved.summary.source_watermark)>Date.parse(bundled.summary.source_watermark) ||
+      (saved.summary.source_watermark===bundled.summary.source_watermark &&
+       Date.parse(saved.summary.query_generated_at)>=Date.parse(bundled.summary.query_generated_at))) return {snapshot:saved,origin:'browser'};
+  return {snapshot:bundled,origin:'bundled'};
 }

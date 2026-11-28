@@ -71,19 +71,38 @@ test('production adapter uses only allowlisted anonymous GETs and no private hea
     await assert.rejects(publicGet('/predictions/current'),PublicApiError);
   } finally {globalThis.fetch=previous;}
 });
-test('single bounded request fails safely on 503 without retry, and later explicit read recovers', async () => {
-  const oldFetch=globalThis.fetch;let attempts=0;
+test('transient 503 gets exactly one delayed retry, then fails safely; later explicit read recovers', async () => {
+  const oldFetch=globalThis.fetch,oldTimer=globalThis.setTimeout;let attempts=0;const delays=[];
+  globalThis.setTimeout=(fn,ms)=>{delays.push(ms);fn();return 0;};
   try {
     globalThis.fetch=async()=>{attempts++;return new Response('',{status:503});};
     await assert.rejects(publicGet('/public/predictions/current'),e=>e.kind==='unavailable');
-    assert.equal(attempts,1);
+    assert.equal(attempts,2);assert.deepEqual(delays.filter(d=>d===10000),[10000]);
+    attempts=0;
     globalThis.fetch=async()=>{attempts++;return Response.json(payload);};
-    assert.equal((await publicGet('/public/predictions/current')).rows,1);assert.equal(attempts,2);
+    assert.equal((await publicGet('/public/predictions/current')).rows,1);assert.equal(attempts,1);
+    globalThis.setTimeout=oldTimer;
     globalThis.fetch=async()=>{throw new Error('PRIVATE RAW NETWORK ERROR');};
     await assert.rejects(api.getCurrentPredictions(),e=>e.message==='unavailable');
     globalThis.fetch=async()=>new Response('PRIVATE BODY',{status:401});
     await assert.rejects(api.getCurrentPredictions(),e=>e.message==='response');
   } finally {globalThis.fetch=oldFetch;}
+});
+test('502 then 200 on summary recovers with one retry; 429, 5xx on other routes, and network errors are never retried',async()=>{
+  const oldFetch=globalThis.fetch,oldTimer=globalThis.setTimeout;let calls=0;
+  globalThis.setTimeout=(fn)=>{fn();return 0;};
+  try{
+    globalThis.fetch=async()=>++calls===1?new Response('',{status:502}):Response.json({ok:true});
+    assert.deepEqual(await publicGet('/public/summary'),{ok:true});assert.equal(calls,2);
+    for(const [path,status] of [['/public/summary',429],['/public/routes',503],['/public/status',504]]){
+      calls=0;globalThis.fetch=async()=>{calls++;return new Response('',{status});};
+      await assert.rejects(publicGet(path),e=>e.kind==='unavailable');assert.equal(calls,1,path+status);
+    }
+    calls=0;globalThis.fetch=async()=>{calls++;throw new Error('timeout');};
+    await assert.rejects(publicGet('/public/summary'),e=>e.kind==='unavailable');assert.equal(calls,1);
+    calls=0;globalThis.fetch=async()=>{calls++;return new Response('',{status:503});};
+    await assert.rejects(publicGet('/public/summary',undefined,undefined,true),e=>e.kind==='unavailable');assert.equal(calls,1);
+  }finally{globalThis.fetch=oldFetch;globalThis.setTimeout=oldTimer;}
 });
 test('identical in-flight reads share one request and use bounded scoring timeout',async()=>{
  const oldFetch=globalThis.fetch,oldTimer=globalThis.setTimeout,oldClear=globalThis.clearTimeout;

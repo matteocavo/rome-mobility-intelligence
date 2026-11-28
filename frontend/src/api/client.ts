@@ -10,7 +10,7 @@ const BASE_URL = import.meta.env?.DEV ? '' : APPROVED_ORIGIN;
 const ROUTES = new Set(['/public/analytics/observed','/public/route-map', '/public/routes', '/public/status', '/public/summary', '/public/predictions/current', '/public/predictions/history', '/public/predictions/current/aggregate', '/public/predictions/history/aggregate']);
 const MAX_RESPONSE_BYTES = 256000;
 export class PublicApiError extends Error {
-  constructor(readonly kind: 'unavailable' | 'response' | 'query') { super(kind); }
+  constructor(readonly kind: 'unavailable' | 'response' | 'query', readonly transient = false) { super(kind); }
 }
 // Coalesce identical reads across widgets. No retry loop: one bounded SQL refresh
 // may outlive a short browser timeout, so never launch another automatically.
@@ -20,9 +20,24 @@ export function publicGet(path: string, query = new URLSearchParams(),
   const key = path + '?' + query.toString();
   const existing = inFlight.get(key);
   if (existing) return existing;
-  const request = publicRead(path, query, progress, noRetry).finally(() => inFlight.delete(key));
+  const request = readWithSingleRetry(path, query, progress, noRetry).finally(() => inFlight.delete(key));
   inFlight.set(key, request);
   return request;
+}
+
+// One delayed retry, only for a gateway-transient 502/503/504 while the Free
+// instance spins up, and only on the two scoring-owned routes. 429 and network
+// errors/timeouts are never retried: a timed-out refresh may still be running.
+const RETRY_DELAY_MS = 10000;
+async function readWithSingleRetry(path: string, query: URLSearchParams,
+  progress?: (message: string, seconds: number) => void, noRetry = false): Promise<any> {
+  try { return await publicRead(path, query, progress, noRetry); }
+  catch (error) {
+    if (noRetry || !(error instanceof PublicApiError) || !error.transient ||
+        (path !== '/public/summary' && path !== '/public/predictions/current')) throw error;
+    await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS));
+    return publicRead(path, query, progress, true);
+  }
 }
 
 async function publicRead(path: string, query = new URLSearchParams(),
@@ -40,6 +55,7 @@ async function publicRead(path: string, query = new URLSearchParams(),
     });
     if (!response.ok) {
       if (![429, 502, 503, 504].includes(response.status)) throw new PublicApiError('response');
+      if (response.status !== 429) throw new PublicApiError('unavailable', true);
     } else {
       if (!response.headers.get('content-type')?.includes('application/json')) throw new PublicApiError('response');
       const reader = response.body?.getReader();
@@ -116,6 +132,12 @@ const pagination = (raw: any): PageInfo => {
       !Array.isArray(raw.items) || raw.items.length>raw.page_size) throw new PublicApiError('response');
   return {source_route_count:optionalNumber(raw.source_route_count),total:raw.total,page:raw.page,page_size:raw.page_size,total_pages:raw.total_pages};
 };
+export function parseSummary(value: any) {
+    if ((value?.snapshot_state!==undefined && !['available','retained'].includes(value.snapshot_state)) || value?.coverage !== 'current_scoring_population' || !Number.isInteger(value.scored_count) || value.scored_count < 0 ||
+        !Number.isInteger(value.route_count) || value.route_count < 0 || !value.observed_delay_distribution ||
+        ['early','minor','moderate','major','critical'].some(key => !Number.isInteger(value.observed_delay_distribution[key]) || value.observed_delay_distribution[key] < 0)) throw new PublicApiError('response');
+    return value;
+}
 export const api = {
   getBaseUrl: () => APPROVED_ORIGIN,
   async getRouteMap(route:string,trip:string):Promise<[number,number][]> {
@@ -130,21 +152,17 @@ export const api = {
     return raw.items.map((r:CatalogRoute)=>({route_id:r.route_id,route_short_name:r.route_short_name,route_long_name:r.route_long_name,route_type:r.route_type}));
   },
   async getSummary(progress?: (message:string,seconds:number)=>void) {
-    const value = await publicGet('/public/summary',undefined,progress);
-    if ((value?.snapshot_state!==undefined && !['available','retained'].includes(value.snapshot_state)) || value?.coverage !== 'current_scoring_population' || !Number.isInteger(value.scored_count) || value.scored_count < 0 ||
-        !Number.isInteger(value.route_count) || value.route_count < 0 || !value.observed_delay_distribution ||
-        ['early','minor','moderate','major','critical'].some(key => !Number.isInteger(value.observed_delay_distribution[key]) || value.observed_delay_distribution[key] < 0)) throw new PublicApiError('response');
-    return value;
+    return parseSummary(await publicGet('/public/summary',undefined,progress));
   },
   async getCurrentPredictions(limit = 20, _forceMock = false,
     progress?: (message: string, seconds: number) => void, params: PageParams = {})
-    : Promise<{data: CurrentPredictionsResponse; raw: any; isFallback: boolean; pagination: PageInfo}> {
+    : Promise<{data: CurrentPredictionsResponse; raw: any; summary?: any; isFallback: boolean; pagination: PageInfo}> {
     if (![10,20,50].includes(limit)) throw new PublicApiError('query');
     const raw=await publicGet('/public/predictions/current',queryFor({page_size:limit as 10|20|50,...params}),progress);
     if(raw.snapshot_state!==undefined && !['available','retained'].includes(raw.snapshot_state))throw new PublicApiError('response');
     const page=pagination(raw);
     const predictions=parseRows({...raw,predictions:raw.items});
-    return {raw,isFallback:false,pagination:page,data:{
+    return {raw,summary:raw.population_summary == null ? undefined : parseSummary(raw.population_summary),isFallback:false,pagination:page,data:{
       snapshot_state:raw.snapshot_state ?? 'available',model_version:'',feature_contract_hash:'',threshold:predictions[0]?.threshold ?? .35,
       source_watermark:raw.source_watermark ?? '',prediction_generated_at:raw.population_generated_at ?? raw.query_generated_at,
       source_age_seconds:optionalNumber(raw.source_age_seconds) ?? NaN,rows:predictions.length,predictions,

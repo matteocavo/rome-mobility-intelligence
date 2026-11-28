@@ -1,6 +1,7 @@
 """Bounded whole-current-population inference/cache, with page operations after global filters."""
 
 import hashlib
+import heapq
 import logging
 import time
 from bisect import bisect_right
@@ -14,6 +15,7 @@ import pandas as pd
 from app.contracts.operational_ml import FEATURES
 from app.contracts.public import (
     BIN_EDGES,
+    PageQuery,
     PredictionAggregate,
     PublicPrediction,
     page_response,
@@ -26,6 +28,7 @@ from app.services.public_summary import NetworkSummary, RouteRisk
 # Immutable tuple storage has no per-row dict/fields-set. Pydantic validation still
 # covers every source row; only the selected <=50 rows become response models.
 PublicRow = namedtuple("PublicRow", PublicPrediction.model_fields)
+RetainedSnapshot = namedtuple("RetainedSnapshot", "rows summary expires")
 logger = logging.getLogger(__name__)
 
 
@@ -63,8 +66,10 @@ class PublicPopulation:
         self._lock, self._expires, self._failed_until = Lock(), 0, 0
         self._rows, self._summary = [], None
         self._snapshot = None
+        self._retained_cache = None
 
-    def _retained(self, snapshot):
+    def _retained(self, snapshot=None):
+        snapshot = snapshot if snapshot is not None else self._retained_cache
         if snapshot is None:
             return None
         watermark = snapshot[1].source_watermark
@@ -73,13 +78,20 @@ class PublicPopulation:
             or not 0 <= (datetime.now(timezone.utc) - watermark).total_seconds() <= 86400
         ):
             return None
-        return snapshot
+        if isinstance(snapshot, RetainedSnapshot):
+            return snapshot
+        # At most twenty existing immutable public rows; never retain a second
+        # complete population, feature frame or filter/search index.
+        rows = heapq.nsmallest(
+            20,
+            (entry[0] for entry in snapshot[0]),
+            key=lambda row: (-row.major_delay_probability, row.observation_id),
+        )
+        return RetainedSnapshot(rows, snapshot[1], snapshot[2])
 
     def _metadata(self, snapshot):
         return {
-            "snapshot_state": "available"
-            if time.monotonic() < min(self._expires, snapshot[2])
-            else "retained"
+            "snapshot_state": "retained" if isinstance(snapshot, RetainedSnapshot) else "available"
         }
 
     def _ensure(self):
@@ -98,8 +110,11 @@ class PublicPopulation:
             model = self.model_getter()
             if model is None or (model.metadata.synthetic and not self.test_mode):
                 raise DataAccessError("Operational model unavailable")
-            # Keep the last validated immutable population until replacement succeeds.
-            # At most one refresh runs; concurrent reads may use explicitly retained data.
+            self._retained_cache = self._retained(cached)
+            self._rows, self._summary, self._snapshot = [], None, None
+            cached = None
+            # Release the full population before loading its replacement. Retained
+            # reads are explicitly restricted to summary and the default first page.
             reclaim_unused_memory()
             started = time.monotonic()
             source_started = time.perf_counter()
@@ -133,6 +148,7 @@ class PublicPopulation:
                 )
                 self._expires = time.monotonic() + 300
                 self._snapshot = (self._rows, self._summary, self._expires)
+                self._retained_cache = None
                 return self._snapshot
             # Inference uses only the reviewed, fixed current-source feature contract.
             values = np.empty(len(frame), dtype=np.float64)
@@ -284,6 +300,7 @@ class PublicPopulation:
             self._rows, self._summary = result, summary
             self._expires = time.monotonic() + 300
             self._snapshot = (self._rows, self._summary, self._expires)
+            self._retained_cache = None
             log_memory("cache_ready")
             logger.info(
                 "public_population_cache rows=%d routes=%d duration_ms=%d total_ms=%d",
@@ -330,6 +347,8 @@ class PublicPopulation:
 
     def aggregate(self, query):
         snapshot = self._ensure()
+        if isinstance(snapshot, RetainedSnapshot):
+            raise DataAccessError("Retained aggregates unavailable")
         rows, summary, _ = snapshot
         self._check(query, rows)
         matches = row_matcher(query)
@@ -362,6 +381,27 @@ class PublicPopulation:
 
     def page(self, query):
         snapshot = self._ensure()
+        if isinstance(snapshot, RetainedSnapshot):
+            if query.model_dump() != PageQuery().model_dump():
+                raise DataAccessError("Retained snapshot supports only the default first page")
+            summary = snapshot.summary
+            return page_response(
+                query,
+                total=summary.scored_count,
+                items=[PublicPrediction.model_validate(row._asdict()) for row in snapshot.rows],
+                coverage="current_scoring_population",
+                watermark=summary.source_watermark,
+                now=datetime.now(timezone.utc),
+                generated=summary.query_generated_at,
+                source_route_count=summary.route_count,
+            ).model_copy(
+                update={
+                    **self._metadata(snapshot),
+                    "population_summary": summary.model_copy(
+                        update=self._metadata(snapshot)
+                    ).model_dump(mode="json"),
+                }
+            )
         rows, summary, _ = snapshot
         self._check(query, rows)
         matches = row_matcher(query)
@@ -391,4 +431,11 @@ class PublicPopulation:
             now=datetime.now(timezone.utc),
             generated=summary.query_generated_at,
             source_route_count=summary.route_count,
-        ).model_copy(update=self._metadata(snapshot))
+        ).model_copy(
+            update={
+                **self._metadata(snapshot),
+                "population_summary": summary.model_copy(
+                    update=self._metadata(snapshot)
+                ).model_dump(mode="json"),
+            }
+        )
