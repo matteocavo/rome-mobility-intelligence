@@ -382,3 +382,36 @@ test('info banner is dismissible, stays closed across sections, reappears on rel
  const reloaded=await mount(bundle,api());
  try { assert.ok(document.querySelector('button[aria-label^="Chiudi banner"]')); } finally {await reloaded.close();}
 });
+
+test('snapshot warning banner is dismissible, persists across sections, returns on reload, keeps navbar indicators, reappears on changed state',async()=>{
+ const saved=JSON.parse(readFileSync('src/data/snapshot.json','utf8'));
+ const now=new Date().toISOString(),feed=new Date(Date.now()-3600000).toISOString();
+ saved.capturedAt=now;saved.summary.source_watermark=saved.current.source_watermark=feed;
+ saved.summary.query_generated_at=saved.current.population_generated_at=now;
+ saved.current.items.forEach(r=>{r.source_watermark=feed;r.prediction_generated_at=now;});
+ const mock=api({getCurrentPredictions:async()=>{throw new Error('offline');}});
+ const app=await mount(bundle,mock,{saved});
+ const close=()=>document.querySelector('button[aria-label="Chiudi avviso snapshot"],button[aria-label="Close snapshot notice"]');
+ const shown=()=>/ultimo snapshot validato|last validated snapshot/.test(document.body.textContent);
+ try {
+  assert.ok(shown());assert.equal(close().getAttribute('aria-label'),'Chiudi avviso snapshot');
+  await act(async()=>{app.views.Header.setLanguage('en');});
+  assert.equal(close().getAttribute('aria-label'),'Close snapshot notice');
+  await act(async()=>{close().click();});
+  assert.equal(close(),null);assert.equal(shown(),false);
+  await act(async()=>{app.views.Header.onNavigate('map');});
+  assert.equal(shown(),false);
+  assert.ok(app.views.Header.dataStatus);assert.notEqual(app.views.Header.apiReachable,undefined);
+  const okCurrent=mock.getCurrentPredictions;
+  mock.getCurrentPredictions=api().getCurrentPredictions;
+  await new Promise(r=>setTimeout(r,20));
+  await app.refresh();
+  mock.getCurrentPredictions=okCurrent;
+  await new Promise(r=>setTimeout(r,20));
+  await app.refresh();
+  // new validated snapshot = changed operational state: the notice must be visible again
+  assert.ok(shown());assert.ok(close());
+ } finally {await app.close();}
+ const reloaded=await mount(bundle,api({getCurrentPredictions:async()=>{throw new Error('offline');}}),{saved});
+ try { assert.ok(close()); assert.ok(shown()); } finally {await reloaded.close();}
+});

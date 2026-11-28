@@ -65,6 +65,7 @@ export function App() {
   const [sourceAgeSeconds, setSourceAgeSeconds] = useState<number>(initialSnapshot?.summary?.source_age_seconds ?? NaN);
   const [error, setError] = useState(false);
   const [dismissedInfoBanner, setDismissedInfoBanner] = useState<string | null>(null);
+  const [dismissedLkgBanner, setDismissedLkgBanner] = useState<string | null>(null);
   const [networkSummary, setNetworkSummary] = useState<any>(initialSnapshot?.summary ?? null);
   const [snapshotOrigin, setSnapshotOrigin] = useState<'API'|'browser'|'backend'|'bundled'|'memory'>(bootSnapshot.origin);
   const scoringBusy = useRef(false);
@@ -305,7 +306,10 @@ export function App() {
           <p>{t.states.unavailable}. {language === 'it' ? 'Nessun dato dimostrativo viene mostrato.' : 'No synthetic data is shown.'}</p>
           <button type="button" onClick={() => loadData(true, false)} className="underline">{language === 'it' ? 'Riprova' : 'Retry'}</button>
         </div>}
-        {degraded && dataSource === 'LKG' && lastValidatedAt && <div role="status" className="bg-white border border-[#FFB300] rounded-xl p-3 text-sm text-[#4B5563]">
+        {degraded && dataSource === 'LKG' && lastValidatedAt && dismissedLkgBanner !== `${snapshotOrigin}|${error}|${currentError}|${lastValidatedAt}` && <div role="status" className="relative bg-white border border-[#FFB300] rounded-xl p-3 pr-10 text-sm text-[#4B5563]">
+          <button type="button" onClick={() => setDismissedLkgBanner(`${snapshotOrigin}|${error}|${currentError}|${lastValidatedAt}`)}
+            aria-label={language==='it' ? 'Chiudi avviso snapshot' : 'Close snapshot notice'}
+            className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded text-[#6B7280] hover:text-[#111827] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8E001C]"><span aria-hidden="true">×</span></button>
           {language === 'it'
             ? `Le previsioni correnti non sono al momento disponibili: sono mostrati i dati dell'ultimo snapshot validato. Snapshot acquisito il ${new Date(lastValidatedAt).toLocaleString('it-IT',{timeZone:'Europe/Rome'})}${networkSummary?.source_watermark ? `; i dati si riferiscono al feed sorgente delle ${new Date(networkSummary.source_watermark).toLocaleString('it-IT',{timeZone:'Europe/Rome'})}` : ''}. L'ora di acquisizione non coincide con l'ora dei dati. Non sono dati in tempo reale.`
             : `Current predictions are temporarily unavailable: the last validated snapshot is shown. Snapshot captured on ${new Date(lastValidatedAt).toLocaleString('en-GB',{timeZone:'Europe/Rome'})}${networkSummary?.source_watermark ? `; the data refer to the source feed as of ${new Date(networkSummary.source_watermark).toLocaleString('en-GB',{timeZone:'Europe/Rome'})}` : ''}. The capture time is not the time of the data. This is not real-time data.`}
