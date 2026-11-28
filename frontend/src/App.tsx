@@ -64,6 +64,7 @@ export function App() {
   const [sourceWatermark, setSourceWatermark] = useState<string>(initialSnapshot?.summary?.source_watermark ?? '');
   const [sourceAgeSeconds, setSourceAgeSeconds] = useState<number>(initialSnapshot?.summary?.source_age_seconds ?? NaN);
   const [error, setError] = useState(false);
+  const [dismissedInfoBanner, setDismissedInfoBanner] = useState<string | null>(null);
   const [networkSummary, setNetworkSummary] = useState<any>(initialSnapshot?.summary ?? null);
   const [snapshotOrigin, setSnapshotOrigin] = useState<'API'|'browser'|'backend'|'bundled'|'memory'>(bootSnapshot.origin);
   const scoringBusy = useRef(false);
@@ -279,7 +280,10 @@ export function App() {
         isRefreshing={isRefreshing}
       />
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
-        {networkSummary && <div role="status" className="rounded-xl border border-[#E5E7EB] bg-white p-3 text-sm text-[#4B5563]">
+        {networkSummary && dismissedInfoBanner !== `${snapshotOrigin}|${error}` && <div role="status" className="relative rounded-xl border border-[#E5E7EB] bg-white p-3 pr-10 text-sm text-[#4B5563]">
+          <button type="button" onClick={() => setDismissedInfoBanner(`${snapshotOrigin}|${error}`)}
+            aria-label={language==='it' ? 'Chiudi banner informativo' : 'Close information banner'}
+            className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded text-[#6B7280] hover:text-[#111827] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8E001C]"><span aria-hidden="true">×</span></button>
           {language==='it' ? ({API:'Dati API validati',memory:'Snapshot conservato in questa pagina',browser:'Snapshot conservato nel browser',backend:'Snapshot conservato dal backend',bundled:'Snapshot LKG distribuito'}[snapshotOrigin]) : ({API:'Validated API data',memory:'Snapshot retained in this page',browser:'Browser-retained snapshot',backend:'Backend-retained snapshot',bundled:'Bundled LKG snapshot'}[snapshotOrigin])}
           {' · '}{language==='it' ? (currentLoading || isRefreshing ? 'Consultabile subito; aggiornamento scoring in corso. I timestamp del feed restano invariati.' : 'Freschezza riferita al feed sorgente, non alla connessione API.') : (currentLoading || isRefreshing ? 'Available now; scoring update in progress. Source timestamps remain unchanged.' : 'Freshness refers to the source feed, not API connectivity.')}
           {error && <p>{language==='it' ? 'Aggiornamento non riuscito. Il pulsante Aggiorna esegue un solo nuovo tentativo; nessun retry automatico.' : 'Update failed. The Refresh button makes one new attempt; there is no automatic retry.'}</p>}
