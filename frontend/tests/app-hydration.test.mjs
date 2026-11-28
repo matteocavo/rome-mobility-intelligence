@@ -330,3 +330,26 @@ test('snapshot change between summary and page uses page-bound summary without a
  try{assert.equal(app.views.HeroOverview.predictionCount,3);assert.equal(app.views.HeroOverview.sourceWatermark,next);assert.equal(app.views.HeroOverview.dataSource,'API');assert.equal(summaries,1);assert.equal(pages,1);}
  finally{await app.close();}
 });
+
+test('info banner is dismissible, stays closed across sections, reappears on reload, and does not hide new errors',async()=>{
+ const mock=api(); const app=await mount(bundle,mock);
+ try {
+  const banner=()=>document.querySelector('[role="status"]');
+  const close=()=>document.querySelector('button[aria-label^="Chiudi banner"],button[aria-label^="Close information"]');
+  assert.match(banner().textContent,/Dati API validati/);
+  assert.equal(close().getAttribute('aria-label'),'Chiudi banner informativo');
+  await act(async()=>{app.views.Header.setLanguage('en');});
+  assert.equal(close().getAttribute('aria-label'),'Close information banner');
+  await act(async()=>{close().click();});
+  assert.equal(close(),null);assert.doesNotMatch(document.body.textContent,/Validated API data/);
+  await act(async()=>{app.views.Header.onNavigate('map');});
+  assert.equal(close(),null);
+  assert.equal(app.views.Header.backendOnline,true);
+  mock.getCurrentPredictions=async()=>{throw new Error('offline');};
+  await app.refresh();
+  assert.match(document.body.textContent,/Update failed|Aggiornamento non riuscito/);
+  assert.ok(close());
+ } finally {await app.close();}
+ const reloaded=await mount(bundle,api());
+ try { assert.ok(document.querySelector('button[aria-label^="Chiudi banner"]')); } finally {await reloaded.close();}
+});
