@@ -277,6 +277,35 @@ test('cold scoring does not block LKG or independent Neon history and reachable 
   assert.equal(app.views.HeroOverview.dataSource,'API');assert.equal(currentCalls,1);
  }finally{await app.close();}
 });
+test('history page and aggregate run sequentially, never in parallel',async()=>{
+ const page=deferred();const order=[];let active=0,maxActive=0;
+ const app=await mount(bundle,api({
+  getHistory:async()=>{order.push('page:start');active++;maxActive=Math.max(maxActive,active);const r=await page.promise;active--;order.push('page:end');return r;},
+  getHistoryAggregate:async()=>{order.push('agg:start');active++;maxActive=Math.max(maxActive,active);active--;return null;}}));
+ try{
+  assert.deepEqual(order,['page:start']);
+  await act(async()=>page.resolve({data:{predictions:[{...row}]},pagination:{total:1,page:1,page_size:20,total_pages:1}}));
+  assert.deepEqual(order,['page:start','page:end','agg:start']);assert.equal(maxActive,1);
+  assert.equal(app.views.HistorySection.error,false);assert.equal(app.views.HistorySection.records.length,1);
+ }finally{await app.close();}
+});
+test('history page failure is explicit (never an empty archive) and recovers on the next read',async()=>{
+ let calls=0;
+ const ok={data:{predictions:[{...row}]},pagination:{total:1,page:1,page_size:20,total_pages:1}};
+ const app=await mount(bundle,api({getHistory:async()=>{if(++calls===1)throw new Error('503');return ok;}}));
+ try{
+  assert.equal(app.views.HistorySection.error,true);assert.equal(app.views.HistorySection.loading,false);
+  assert.equal(app.views.HistorySection.pageInfo.total,0);
+  await act(async()=>{app.views.HistorySection.onParametersChange({page:1,page_size:20,sort:'time_desc'});});
+  assert.equal(app.views.HistorySection.error,false);assert.equal(app.views.HistorySection.records.length,1);assert.equal(calls,2);
+ }finally{await app.close();}
+});
+test('history partial success: page rows stay visible when only the aggregate fails',async()=>{
+ const ok={data:{predictions:[{...row}]},pagination:{total:1,page:1,page_size:20,total_pages:1}};
+ const app=await mount(bundle,api({getHistory:async()=>ok,getHistoryAggregate:async()=>{throw new Error('503');}}));
+ try{assert.equal(app.views.HistorySection.error,false);assert.equal(app.views.HistorySection.records.length,1);assert.equal(app.views.HistorySection.aggregate,null);assert.equal(app.views.HistorySection.loading,false);}
+ finally{await app.close();}
+});
 test('retained backend responses stay STALE and initial aggregate uses one request',async()=>{
  let aggregateCalls=0;
  const app=await mount(bundle,api({getSummary:async()=>({...summary(2),snapshot_state:'retained'}),

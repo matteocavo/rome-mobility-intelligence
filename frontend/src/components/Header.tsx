@@ -37,7 +37,6 @@ export const Header: React.FC<HeaderProps> = ({
   isFallback,
   backendOnline = false,
   apiReachable,
-  scoringState,
   dataStatus = 'UNAVAILABLE',
   unavailable,
   degraded = false,
@@ -58,9 +57,6 @@ export const Header: React.FC<HeaderProps> = ({
     ? 'bg-[#8E001C]' : degraded ? 'bg-[#FFB300]' : isConnected ? 'bg-[#10B981]' : 'bg-[#FFB300]';
   const freshnessLabel = t.status.freshnessLabels[dataStatus];
   const statusBadges = <>
-    {scoringState && <span role="status" className="rounded border border-[#E5E7EB] px-1.5 py-0.5 text-[11px]">
-      {language==='it' ? ({updating:'Scoring in aggiornamento',available:'Scoring disponibile',unavailable:'Scoring non disponibile'}[scoringState]) : ({updating:'Scoring updating',available:'Scoring available',unavailable:'Scoring unavailable'}[scoringState])}
-    </span>}
     <span role="status" aria-label={`${t.status.connection}: ${statusLabel}`}
       className="flex min-w-0 items-center gap-1.5 rounded border border-[#E5E7EB] bg-[#F8F9FA] px-2 py-0.5 text-[11px] font-medium text-[#4B5563]">
       <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDot}`} />
@@ -110,13 +106,9 @@ export const Header: React.FC<HeaderProps> = ({
               </svg>
             </div>
             <div className="min-w-0">
-              <div className="leading-tight">
-                <span className="text-xs sm:text-base font-extrabold tracking-tight text-[#111827]">
-                  Rome Mobility <span className="text-[#8E001C]">Intelligence</span>
-                </span>
-              </div>
-              <span className="hidden sm:block text-[11px] text-[#6B7280] font-medium tracking-tight">
-                {language === 'it' ? 'Trasporto pubblico & ritardi' : 'Transit reliability & delay prediction'}
+              <span className="block text-xs sm:text-base font-extrabold leading-tight tracking-tight text-[#111827]">
+                <span className="block">Rome Mobility</span>
+                <span className="block text-[#8E001C]">Intelligence</span>
               </span>
             </div>
           </div>

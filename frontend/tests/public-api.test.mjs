@@ -104,6 +104,23 @@ test('502 then 200 on summary recovers with one retry; 429, 5xx on other routes,
     await assert.rejects(publicGet('/public/summary',undefined,undefined,true),e=>e.kind==='unavailable');assert.equal(calls,1);
   }finally{globalThis.fetch=oldFetch;globalThis.setTimeout=oldTimer;}
 });
+test('history page and aggregate retry exactly once on 503 then recover; 429 and second 503 are not retried further',async()=>{
+  const oldFetch=globalThis.fetch,oldTimer=globalThis.setTimeout;let calls=0;const delays=[];
+  globalThis.setTimeout=(fn,ms)=>{delays.push(ms);fn();return 0;};
+  try{
+    for(const path of ['/public/predictions/history','/public/predictions/history/aggregate']){
+      calls=0;globalThis.fetch=async()=>++calls===1?new Response('',{status:503}):Response.json({ok:path});
+      assert.deepEqual(await publicGet(path),{ok:path});assert.equal(calls,2,path);
+      calls=0;globalThis.fetch=async()=>{calls++;return new Response('',{status:503});};
+      await assert.rejects(publicGet(path),e=>e.kind==='unavailable');assert.equal(calls,2,path+' max one retry');
+      calls=0;globalThis.fetch=async()=>{calls++;return new Response('',{status:429});};
+      await assert.rejects(publicGet(path),e=>e.kind==='unavailable');assert.equal(calls,1,path+' 429');
+      calls=0;globalThis.fetch=async()=>{calls++;return new Response('',{status:422});};
+      await assert.rejects(publicGet(path));assert.equal(calls,1,path+' 422');
+    }
+    assert.ok(delays.some(ms=>ms===1500));
+  }finally{globalThis.fetch=oldFetch;globalThis.setTimeout=oldTimer;}
+});
 test('identical in-flight reads share one request and use bounded scoring timeout',async()=>{
  const oldFetch=globalThis.fetch,oldTimer=globalThis.setTimeout,oldClear=globalThis.clearTimeout;
  let finish,calls=0;const timeouts=[];
