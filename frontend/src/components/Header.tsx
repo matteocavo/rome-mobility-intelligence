@@ -110,13 +110,9 @@ export const Header: React.FC<HeaderProps> = ({
               </svg>
             </div>
             <div className="min-w-0">
-              <div className="leading-tight">
-                <span className="text-xs sm:text-base font-extrabold tracking-tight text-[#111827]">
-                  Rome Mobility <span className="text-[#8E001C]">Intelligence</span>
-                </span>
-              </div>
-              <span className="hidden sm:block text-[11px] text-[#6B7280] font-medium tracking-tight">
-                {language === 'it' ? 'Trasporto pubblico & ritardi' : 'Transit reliability & delay prediction'}
+              <span className="block text-xs sm:text-base font-extrabold leading-tight tracking-tight text-[#111827]">
+                <span className="block">Rome Mobility</span>
+                <span className="block text-[#8E001C]">Intelligence</span>
               </span>
             </div>
           </div>
