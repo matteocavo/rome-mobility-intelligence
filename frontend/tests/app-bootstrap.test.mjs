@@ -37,6 +37,7 @@ async function bootstrap(snapshot) {
         return `const ${name} = props => globalThis.__rmiBootstrapProbe('${name}', props);`;
       }
       if (specifier === './api/client') return `import { parseRows } from '${pathToFileURL(join(root, 'src/api/snapshotSchema.js')).href}'; const api = {};`;
+      if (specifier === './api/snapshotStore.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/snapshotStore.js')).href);
       if (specifier === './api/snapshotSchema.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/snapshotSchema.js')).href);
       if (specifier === './api/freshness.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/freshness.js')).href);
       if (specifier === './api/modelInfo') return 'const DOCUMENTED_MODEL_INFO = {};';

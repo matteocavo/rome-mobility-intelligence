@@ -124,3 +124,14 @@ for (const language of ['it', 'en']) {
     });
   }
 }
+
+for (const language of ['it','en']) {
+  test(`${language}: API reachability remains visible during scoring refresh`,()=>{
+    const html=renderToStaticMarkup(React.createElement(Header,props(language,{
+      apiReachable:true,backendOnline:false,isChecking:true,isWaking:true,scoringState:'updating',dataStatus:'STALE',
+    })));
+    assert.ok(html.includes(translations[language].status.connected));
+    assert.ok(html.includes(language==='it'?'Scoring in aggiornamento':'Scoring updating'));
+    assert.ok(html.includes(translations[language].status.freshnessLabels.STALE));
+  });
+}

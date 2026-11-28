@@ -23,10 +23,13 @@ import { api, parseRows } from './api/client';
 import { validateSnapshot, sourceAgeSeconds as computeSourceAge } from './api/snapshotSchema.js';
 import { classifyFreshness, nextFreshnessCheck, type DataSource } from './api/freshness.js';
 import { DOCUMENTED_MODEL_INFO } from './api/modelInfo';
+// @ts-ignore
+import { browserSnapshot, rememberSnapshot, chooseSnapshot } from './api/snapshotStore.js';
 import bundledSnapshotRaw from './data/snapshot.json';
 import { Language, translations } from './i18n/translations';
 
-const initialSnapshot = validateSnapshot(bundledSnapshotRaw);
+const bootSnapshot = chooseSnapshot(browserSnapshot(), validateSnapshot(bundledSnapshotRaw));
+const initialSnapshot = bootSnapshot.snapshot;
 
 function initialCurrentPredictions(): CurrentPrediction[] {
   if (!initialSnapshot) return [];
@@ -62,6 +65,9 @@ export function App() {
   const [sourceAgeSeconds, setSourceAgeSeconds] = useState<number>(initialSnapshot?.summary?.source_age_seconds ?? NaN);
   const [error, setError] = useState(false);
   const [networkSummary, setNetworkSummary] = useState<any>(initialSnapshot?.summary ?? null);
+  const [snapshotOrigin, setSnapshotOrigin] = useState<'API'|'browser'|'backend'|'bundled'|'memory'>(bootSnapshot.origin);
+  const scoringBusy = useRef(false);
+  const mounted = useRef(false);
   const [dataSource, setDataSource] = useState<DataSource>(initialSnapshot ? 'LKG' : null);
   const [lastValidatedAt, setLastValidatedAt] = useState<string | null>(initialSnapshot?.capturedAt ?? null);
   useEffect(() => {
@@ -95,7 +101,7 @@ export function App() {
   // Derived: the service is reachable when at least one of those sources answered on its latest attempt; it is
   // fully unreachable only when no source answers. It means "the public service answers", not "live scoring
   // works", and it never makes data fresher.
-  const serviceReachable = routesOk === true || historyOk === true;
+  const serviceReachable = routesOk === true || historyOk === true || backendOnline;
 
   const [loading, setLoading] = useState<boolean>(!initialSnapshot);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -109,22 +115,21 @@ export function App() {
   const [currentLoading,setCurrentLoading]=useState<boolean>(!initialSnapshot), [historyLoading,setHistoryLoading]=useState<boolean>(!initialSnapshot);
   const [currentError,setCurrentError]=useState(false), [historyError,setHistoryError]=useState(false);
   const currentParams=useRef<PageParams>({page:1,page_size:20,sort:'risk_desc'});
+  const pendingCurrent=useRef<PageParams|null>(null);
   const historyParams=useRef<PageParams>({page:1,page_size:20,sort:'time_desc'});
   const currentGeneration=useRef(0),historyGeneration=useRef(0);
   const liveGeneration=useRef(0);
   const networkWatermark=useRef<string|null>(initialSnapshot?.summary?.source_watermark ?? null);
   const networkGenerated=useRef<string|null>(initialSnapshot?.summary?.query_generated_at ?? null);
   const fetchCurrent=useCallback(async(params:PageParams, background=false, hydrationAttempt?:number):Promise<boolean>=>{
+    if (scoringBusy.current) return false;
+    scoringBusy.current=true;
     const generation=++currentGeneration.current;
-    if (hydrationAttempt !== undefined && hydrationAttempt !== liveGeneration.current) return false;
+    if (hydrationAttempt !== undefined && hydrationAttempt !== liveGeneration.current) {scoringBusy.current=false;return false;}
     if (!background) { setCurrentLoading(true); setCurrentError(false); setCurrentPredictions([]); setSelectedVehicle(null); }
     else { setCurrentLoading(true); }
     if (!background) { setCurrentAggregate(null); }
     setCurrentAggregateLoading(true);
-    const aggregateRequest=api.getCurrentAggregate(params).then(
-      value=>generation===currentGeneration.current?(setCurrentAggregate(value),value):null,
-      ()=>null,
-    ).finally(()=>{if(generation===currentGeneration.current)setCurrentAggregateLoading(false);});
     try {
       const response=await api.getCurrentPredictions(params.page_size??20,false,undefined,params);
       if(generation!==currentGeneration.current)return false;
@@ -132,7 +137,7 @@ export function App() {
       if ((response.pagination.total > 0 || (response.data.source_watermark ?? '') !== '') && classifyFreshness({ watermark: response.data.source_watermark,
         source: 'API', receivedAt: acquiredAt }).status === 'UNAVAILABLE') throw new Error('Invalid source timestamp');
       if(response.data.source_watermark!==networkWatermark.current || response.data.prediction_generated_at!==networkGenerated.current){
-        const summary=await api.getSummary();
+        const summary=response.summary ?? await api.getSummary();
         if(generation!==currentGeneration.current)return false;
         if(response.data.source_watermark!==summary.source_watermark || response.data.prediction_generated_at!==summary.query_generated_at)throw new Error('Inconsistent current population');
         networkWatermark.current=summary.source_watermark;networkGenerated.current=summary.query_generated_at;
@@ -140,12 +145,20 @@ export function App() {
         void api.getCurrentAggregate({}).then(value=>{if(generation===currentGeneration.current)setNetworkAggregate(value);},()=>{});
       }
       setCurrentPredictions(response.data.predictions);setCurrentPageInfo(response.pagination);setPageLoaded(true);setBackendOnline(true);setError(false);
-      setDataSource('API');setLastValidatedAt(new Date().toISOString());setFreshnessNow(Date.now());
+      const retained=response.data.snapshot_state==='retained';
+      setSnapshotOrigin(retained?'backend':'API');setDataSource(retained?'LKG':'API');setLastValidatedAt(acquiredAt);setFreshnessNow(Date.now());
       if(response.data.threshold)setThreshold(response.data.threshold);
-    await aggregateRequest;
+    await api.getCurrentAggregate(params).then(
+      value=>{if(generation===currentGeneration.current)setCurrentAggregate(value);},()=>{},
+    );
     return true;
-  } catch { if(generation===currentGeneration.current){ setBackendOnline(false); setDataSource(previous=>previous ? 'LKG' : null); if(!background){setCurrentPredictions([]);setCurrentPageInfo(emptyPage);setCurrentError(true);} else {setCurrentError(false);} } return false; }
-  finally { if(generation===currentGeneration.current)setCurrentLoading(false); }
+  } catch { if(generation===currentGeneration.current){ setBackendOnline(false); setSnapshotOrigin(previous=>previous==='API'?'memory':previous); setDataSource(previous=>previous ? 'LKG' : null); if(!background){setCurrentPredictions([]);setCurrentPageInfo(emptyPage);setCurrentError(true);} else {setCurrentError(false);} } return false; }
+  finally {
+    scoringBusy.current=false;
+    if(generation===currentGeneration.current){setCurrentLoading(false);setCurrentAggregateLoading(false);}
+    const pending=pendingCurrent.current;pendingCurrent.current=null;
+    if(pending && mounted.current)void fetchCurrent(pending,false);
+  }
   },[]);
   const fetchHistory=useCallback(async(params:PageParams, background=false)=>{
     const generation=++historyGeneration.current;
@@ -165,6 +178,7 @@ export function App() {
   },[]);
   const changeCurrent=useCallback((patch:PageParams)=>{
     currentParams.current={...currentParams.current,...patch};
+    if(scoringBusy.current){pendingCurrent.current=currentParams.current;return;}
     void fetchCurrent(currentParams.current, false);
   },[fetchCurrent]);
   const changeHistory=useCallback((patch:PageParams)=>{
@@ -172,20 +186,24 @@ export function App() {
     void fetchHistory(historyParams.current, false);
   },[fetchHistory]);
   const loadData=useCallback(async(refresh=false, background=false)=>{
+    if(scoringBusy.current)return;
+    scoringBusy.current=true;
+    const params={...currentParams.current};
     const attempt=++liveGeneration.current;
     const generation=++currentGeneration.current;
-    const active=()=>attempt===liveGeneration.current && generation===currentGeneration.current;
+    const active=()=>mounted.current && attempt===liveGeneration.current && generation===currentGeneration.current;
     setIsRefreshing(refresh || background);setError(false);
     if(!background){setLoading(true);setIsWaking(true);setCurrentLoading(true);}
     setWakingMessage(language==='it'?'Avvio del servizio dati…':'Waking data service…');
     try {
-      const [summary,response]=await Promise.all([
-        api.getSummary((message,seconds)=>{if(active())setWakingMessage(
-          language==='it'?`Connessione agli ultimi dati disponibili… (${seconds}s)`:`${message} (${seconds}s)`
-        );}),
-        api.getCurrentPredictions(currentParams.current.page_size??20,false,undefined,currentParams.current),
-      ]);
+      // Summary owns the refresh; request the page after it to avoid competing
+      // refreshes and transient 503s on an initially empty population.
+      let summary=await api.getSummary((message,seconds)=>{if(active())setWakingMessage(
+        language==='it'?`Connessione agli ultimi dati disponibili… (${seconds}s)`:`${message} (${seconds}s)`
+      );});
+      const response=await api.getCurrentPredictions(params.page_size??20,false,undefined,params);
       if(!active())return;
+      summary=response.summary ?? summary;
       if(response.data.source_watermark!==summary.source_watermark ||
         response.data.prediction_generated_at!==summary.query_generated_at)throw new Error('Inconsistent current population');
       const acquiredAt = new Date().toISOString();
@@ -195,21 +213,31 @@ export function App() {
       setNetworkSummary(summary);networkWatermark.current=summary.source_watermark;networkGenerated.current=summary.query_generated_at;
       setCurrentPredictions(response.data.predictions);setCurrentPageInfo(response.pagination);
       setPageLoaded(true);setCurrentError(false);setBackendOnline(true);
-      setDataSource('API');setLastValidatedAt(acquiredAt);setFreshnessNow(Date.now());
+      const retained=summary.snapshot_state==='retained' || response.data.snapshot_state==='retained';
+      setSnapshotOrigin(retained?'backend':'API');setDataSource(retained?'LKG':'API');setLastValidatedAt(acquiredAt);setFreshnessNow(Date.now());
       if(response.data.threshold)setThreshold(response.data.threshold);
-      void api.getCurrentAggregate({}).then(value=>{if(active())setNetworkAggregate(value);},()=>{});
-      void api.getCurrentAggregate(currentParams.current).then(value=>{if(active())setCurrentAggregate(value);},()=>{});
+      const sameScope = !['route','stop','query','risk_class','mode','from','to'].some(k=>{
+        const v=(params as any)[k];return v && v!=='all';
+      });
+      if(sameScope && params.page===1 && params.sort==='risk_desc')rememberSnapshot(summary,response.raw,acquiredAt);
+      void api.getCurrentAggregate({}).then(value=>{if(active()){setNetworkAggregate(value);if(sameScope)setCurrentAggregate(value);}},()=>{});
+      if(!sameScope)void api.getCurrentAggregate(params).then(value=>{if(active())setCurrentAggregate(value);},()=>{});
     } catch {
-      if(active()){setBackendOnline(false);setError(true);setDataSource(previous=>previous ? 'LKG' : null);}
+      if(active()){setBackendOnline(false);setError(true);setSnapshotOrigin(previous=>previous==='API'?'memory':previous);setDataSource(previous=>previous ? 'LKG' : null);}
     } finally {
+      scoringBusy.current=false;
       if(attempt===liveGeneration.current){setLoading(false);setIsRefreshing(false);setIsWaking(false);}
       if(active()){setCurrentLoading(false);setCurrentAggregateLoading(false);}
+      const pending=pendingCurrent.current;pendingCurrent.current=null;
+      if(pending && mounted.current)void fetchCurrent(pending,false);
     }
-    if(active())await fetchHistory(historyParams.current,background);
-  },[language,fetchHistory]);
+
+  },[language,fetchCurrent]);
+  useEffect(()=>{void fetchHistory(historyParams.current,!!initialSnapshot);},[fetchHistory]);
   useEffect(()=>{
+    mounted.current=true;
     document.documentElement.lang=language;void loadData(false,!!initialSnapshot);
-    return ()=>{++liveGeneration.current;++currentGeneration.current;};
+    return ()=>{mounted.current=false;};
   },[loadData,language]);
   const handleNavigate=(sectionId:string)=>{
     setActiveSection(sectionId);
@@ -239,16 +267,24 @@ export function App() {
         onNavigate={handleNavigate}
         isFallback={isFallback}
         backendOnline={backendOnline}
+        apiReachable={serviceReachable ? true : routesOk===false && historyOk===false ? false : null}
+        scoringState={currentLoading || isRefreshing ? 'updating' : backendOnline && dataSource==='API' ? 'available' : 'unavailable'}
         dataStatus={freshness.status}
         unavailable={(liveScoringFailed && !serviceReachable) || loading}
         degraded={degraded}
         isChecking={currentLoading}
         isWaking={isWaking || loading}
         wakingMessage={wakingMessage}
-        onRefresh={() => loadData(true, true)}
+        onRefresh={() => {void loadData(true, true);void fetchHistory(historyParams.current,true);}}
         isRefreshing={isRefreshing}
       />
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
+        {networkSummary && <div role="status" className="rounded-xl border border-[#E5E7EB] bg-white p-3 text-sm text-[#4B5563]">
+          {language==='it' ? ({API:'Dati API validati',memory:'Snapshot conservato in questa pagina',browser:'Snapshot conservato nel browser',backend:'Snapshot conservato dal backend',bundled:'Snapshot LKG distribuito'}[snapshotOrigin]) : ({API:'Validated API data',memory:'Snapshot retained in this page',browser:'Browser-retained snapshot',backend:'Backend-retained snapshot',bundled:'Bundled LKG snapshot'}[snapshotOrigin])}
+          {' · '}{language==='it' ? (currentLoading || isRefreshing ? 'Consultabile subito; aggiornamento scoring in corso. I timestamp del feed restano invariati.' : 'Freschezza riferita al feed sorgente, non alla connessione API.') : (currentLoading || isRefreshing ? 'Available now; scoring update in progress. Source timestamps remain unchanged.' : 'Freshness refers to the source feed, not API connectivity.')}
+          {error && <p>{language==='it' ? 'Aggiornamento non riuscito. Il pulsante Aggiorna esegue un solo nuovo tentativo; nessun retry automatico.' : 'Update failed. The Refresh button makes one new attempt; there is no automatic retry.'}</p>}
+        </div>}
+
         {error && !initialSnapshot && <div role="alert" className="bg-white border border-[#8E001C] rounded-xl p-4">
           <p>{t.states.unavailable}. {language === 'it' ? 'Nessun dato dimostrativo viene mostrato.' : 'No synthetic data is shown.'}</p>
           <button type="button" onClick={() => loadData(true, false)} className="underline">{language === 'it' ? 'Riprova' : 'Retry'}</button>

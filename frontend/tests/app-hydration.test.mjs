@@ -24,11 +24,12 @@ const bundle = {
     page: 1, page_size: 20, total_pages: 1, source_watermark: stamp, population_generated_at: stamp },
 };
 
-async function mount(snapshot, apiMock) {
+async function mount(snapshot, apiMock, options = {}) {
   const directory = mkdtempSync(join(root, 'tests/.compiled-app-'));
   const captured = {};
   globalThis.__rmiBootstrapProbe = (name, props) => { captured[name] = props; return null; };
-  const dom = new JSDOM('<div id="root"></div>');
+  const dom = new JSDOM('<div id="root"></div>',{url:'https://rmi.test/'});
+  if(options.saved)dom.window.localStorage.setItem('rmi.public.snapshot.v1',JSON.stringify(options.saved));
   globalThis.window = dom.window; globalThis.document = dom.window.document;
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   globalThis.__rmiApi = apiMock;
@@ -44,6 +45,7 @@ async function mount(snapshot, apiMock) {
         return `const ${name} = props => globalThis.__rmiBootstrapProbe('${name}', props);`;
       }
       if (specifier === './api/client') return `import { parseRows } from '${pathToFileURL(join(root, 'src/api/snapshotSchema.js')).href}'; const api = globalThis.__rmiApi;`;
+      if (specifier === './api/snapshotStore.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/snapshotStore.js')).href);
       if (specifier === './api/snapshotSchema.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/snapshotSchema.js')).href);
       if (specifier === './api/freshness.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/freshness.js')).href);
       if (specifier === './api/modelInfo') return 'const DOCUMENTED_MODEL_INFO = {};';
@@ -55,7 +57,7 @@ async function mount(snapshot, apiMock) {
     writeFileSync(target, code);
     const { App } = await import(pathToFileURL(target).href);
     reactRoot = createRoot(document.getElementById('root'));
-    await act(async () => { reactRoot.render(React.createElement(App)); });
+    await act(async () => { reactRoot.render(options.strict ? React.createElement(React.StrictMode,null,React.createElement(App)) : React.createElement(App)); });
     return { views: captured, refresh: () => act(async () => { captured.Header.onRefresh(); }),
       searchCurrent: value => act(async () => { captured.LineSearch.onSearch(value); }),
       close: async () => { await act(async () => reactRoot.unmount()); cleanup(); } };
@@ -96,15 +98,15 @@ test('refresh keeps latest live rows visible and retains them after failure',asy
   assert.equal(app.views.HeroOverview.dataSource,'LKG');assert.equal(app.views.HeroOverview.lastValidatedAt,lastAcquisition);
  } finally {await app.close();}
 });
-test('summary waits for current before promotion and stale refresh cannot overwrite newer state',async()=>{
+test('summary waits for current before promotion and duplicate refresh cannot overlap SQL',async()=>{
  const mock=api(); const app=await mount(bundle,mock);
  try {
   const old=deferred(); mock.getSummary=async()=>summary(3); mock.getCurrentPredictions=()=>old.promise;
   await app.refresh(); assert.equal(app.views.HeroOverview.predictionCount,2);
   mock.getSummary=async()=>summary(4); mock.getCurrentPredictions=async()=>current(4);
-  await app.refresh(); assert.equal(app.views.HeroOverview.predictionCount,4);
+  await app.refresh(); assert.equal(app.views.HeroOverview.predictionCount,2);
   await act(async()=>old.resolve(current(3)));
-  assert.equal(app.views.HeroOverview.predictionCount,4); assert.equal(app.views.LivePredictions.predictions.length,4);
+  assert.equal(app.views.HeroOverview.predictionCount,3); assert.equal(app.views.LivePredictions.predictions.length,3);
  } finally {await app.close();}
 });
 
@@ -254,9 +256,77 @@ test('degraded banner separates snapshot capture time from the source feed water
  const snapshot={...JSON.parse(JSON.stringify(bundle).replaceAll(stamp,'2026-10-30T07:47:16Z')),capturedAt:'2026-10-30T09:58:53Z'};
  const app=await mount(snapshot,api({getCurrentPredictions:off,getSummary:off}));
  try {
-  const text=document.querySelector('[role="status"]')?.textContent??'';
+  const text=[...document.querySelectorAll('[role="status"]')].map(x=>x.textContent).join(' ');
   assert.match(text,/Snapshot acquisito il 30\/10\/2026, 10:58:53/);
   assert.match(text,/feed sorgente delle 30\/10\/2026, 08:47:16/);
   assert.match(text,/non coincide con l'ora dei dati/);
  } finally {await app.close();}
+});
+
+
+test('cold scoring does not block LKG or independent Neon history and reachable API',async()=>{
+ const pending=deferred();let historyCalls=0,currentCalls=0;
+ const app=await mount(bundle,api({getSummary:()=>pending.promise,getCurrentPredictions:async()=>{currentCalls++;return current(2);},
+   getHistory:async()=>{historyCalls++;return {data:{predictions:[]},pagination:{total:0,page:1,page_size:20,total_pages:1}};}}));
+ try {
+  assert.equal(app.views.HeroOverview.predictionCount,1);assert.equal(app.views.HeroOverview.dataSource,'LKG');
+  assert.equal(app.views.Header.apiReachable,true);assert.equal(app.views.Header.scoringState,'updating');
+  assert.equal(historyCalls,1);assert.equal(currentCalls,0);
+  await app.refresh();assert.equal(currentCalls,0);
+  await act(async()=>pending.resolve(summary(2)));
+  assert.equal(app.views.HeroOverview.dataSource,'API');assert.equal(currentCalls,1);
+ }finally{await app.close();}
+});
+test('retained backend responses stay STALE and initial aggregate uses one request',async()=>{
+ let aggregateCalls=0;
+ const app=await mount(bundle,api({getSummary:async()=>({...summary(2),snapshot_state:'retained'}),
+  getCurrentPredictions:async()=>{const r=current(2);r.data.snapshot_state='retained';return r;},
+  getCurrentAggregate:async()=>{aggregateCalls++;return null;}}));
+ try{assert.equal(app.views.HeroOverview.dataSource,'LKG');assert.equal(app.views.Header.dataStatus,'STALE');assert.equal(aggregateCalls,1);}
+ finally{await app.close();}
+});
+
+
+test('StrictMode restart shares scoring initialization and still promotes API snapshot',async()=>{
+ let calls=0;const pending=deferred();
+ const app=await mount(bundle,api({getSummary:()=>{calls++;return pending.promise;}}),{strict:true});
+ try{assert.equal(calls,1);await act(async()=>pending.resolve(summary(2)));assert.equal(app.views.HeroOverview.dataSource,'API');}
+ finally{await app.close();}
+});
+test('browser snapshot is available before APIs; expired snapshot falls back to bundled LKG',async()=>{
+ const saved=JSON.parse(readFileSync('src/data/snapshot.json','utf8'));
+ const now=new Date().toISOString(),feed=new Date(Date.now()-3600000).toISOString();
+ saved.capturedAt=now;saved.summary.source_watermark=saved.current.source_watermark=feed;
+ saved.summary.query_generated_at=saved.current.population_generated_at=now;
+ saved.current.items.forEach(r=>{r.source_watermark=feed;r.prediction_generated_at=now;});
+ const pending=deferred();
+ const first=await mount(bundle,api({getSummary:()=>pending.promise}),{saved});
+ try{assert.equal(first.views.HeroOverview.predictionCount,saved.summary.scored_count);assert.equal(first.views.HeroOverview.lastValidatedAt,now);assert.match(document.body.textContent,/Snapshot conservato nel browser/);}
+ finally{await first.close();}
+ saved.capturedAt=new Date(Date.now()-90000000).toISOString();
+ const second=await mount(bundle,api({getSummary:()=>pending.promise}),{saved});
+ try{assert.equal(second.views.HeroOverview.predictionCount,1);assert.match(document.body.textContent,/Snapshot LKG distribuito/);}
+ finally{await second.close();}
+});
+
+
+test('filters queued during scoring wait execute once after the active read completes',async()=>{
+ const pending=deferred(),queries=[];
+ const app=await mount(bundle,api({getSummary:()=>pending.promise,getCurrentPredictions:async(_n,_f,_p,params)=>{queries.push(params.query??'');return current(2);}}));
+ try{
+  await app.searchCurrent('first');await app.searchCurrent('latest');assert.equal(queries.length,0);
+  await act(async()=>pending.resolve(summary(2)));
+  assert.deepEqual(queries,['','latest']);assert.equal(app.views.Header.scoringState,'available');
+ }finally{await app.close();}
+});
+
+
+test('snapshot change between summary and page uses page-bound summary without a retry',async()=>{
+ let summaries=0,pages=0;const next='2026-10-29T07:00:00Z';
+ const app=await mount(bundle,api({getSummary:async()=>{summaries++;return summary(2);},getCurrentPredictions:async()=>{
+   pages++;const r=current(3);r.data.source_watermark=next;r.data.prediction_generated_at=next;
+   r.summary={...summary(3),source_watermark:next,query_generated_at:next};return r;
+ }}));
+ try{assert.equal(app.views.HeroOverview.predictionCount,3);assert.equal(app.views.HeroOverview.sourceWatermark,next);assert.equal(app.views.HeroOverview.dataSource,'API');assert.equal(summaries,1);assert.equal(pages,1);}
+ finally{await app.close();}
 });

@@ -57,3 +57,21 @@ happened. A useful passenger prediction must precede its target event and satisf
 the separate model/target temporal validation requirements. DELAYED is not proof
 of that validity, nor permission to persist expired operational predictions.
 This frontend classification changes no model, inference or persistence guard.
+
+
+## Availability and retained snapshots
+
+API reachability, scoring update state, snapshot provenance and feed age are
+separate indicators. A reachable catalog/history API does not assert that
+Databricks or scoring is available. The page remains usable during initialization
+using the browser snapshot, falling back to the distributed LKG. A failed refresh
+retains the page's last valid data and original successful acquisition timestamp.
+Provenance distinguishes API, backend-retained, browser-retained, in-page retained
+and bundled LKG. All retained sources use STALE, irrespective of source age.
+
+An explicitly retained backend response keeps the source and prediction generation
+timestamps; acquisition still denotes receipt by this browser, never Bronze
+acquisition. Browser records expire at 24 hours from acquisition or source time;
+backend fallback is bounded by source age of 24 hours. The bundled LKG remains a
+labelled historical fallback under the pre-existing policy. No TTL changes LIVE,
+DELAYED, the 4h30 UI boundary or the two-hour persistence admission policy.

@@ -5,12 +5,13 @@ const DELAYED_MAX_AGE_SECONDS = 16200;
 export function classifyFreshness({ watermark, source, receivedAt, now = Date.now() }) {
   const sourceTime = typeof watermark === 'string' ? Date.parse(watermark) : NaN;
   const receivedTime = typeof receivedAt === 'string' ? Date.parse(receivedAt) : NaN;
-  const invalidReceipt = receivedAt != null && (!Number.isFinite(receivedTime) || receivedTime > now);
-  if (!Number.isFinite(now) || !['API', 'LKG'].includes(source) || !Number.isFinite(sourceTime) || sourceTime > now ||
-      invalidReceipt || (Number.isFinite(receivedTime) && sourceTime > receivedTime)) {
+  const skew = source === 'LKG' ? 300000 : 0;
+  const invalidReceipt = receivedAt != null && (!Number.isFinite(receivedTime) || receivedTime > now + skew);
+  if (!Number.isFinite(now) || !['API', 'LKG'].includes(source) || !Number.isFinite(sourceTime) || sourceTime > now + skew ||
+      invalidReceipt || (Number.isFinite(receivedTime) && sourceTime > receivedTime + skew)) {
     return { status: 'UNAVAILABLE', ageSeconds: NaN };
   }
-  const ageSeconds = (now - sourceTime) / 1000;
+  const ageSeconds = Math.max(0, (now - sourceTime) / 1000);
   if (source === 'LKG' || ageSeconds > DELAYED_MAX_AGE_SECONDS) return { status: 'STALE', ageSeconds };
   return { status: ageSeconds <= LIVE_MAX_AGE_SECONDS ? 'LIVE' : 'DELAYED', ageSeconds };
 }

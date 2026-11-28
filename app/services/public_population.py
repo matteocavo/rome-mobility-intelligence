@@ -1,6 +1,7 @@
 """Bounded whole-current-population inference/cache, with page operations after global filters."""
 
 import hashlib
+import heapq
 import logging
 import time
 from bisect import bisect_right
@@ -14,6 +15,7 @@ import pandas as pd
 from app.contracts.operational_ml import FEATURES
 from app.contracts.public import (
     BIN_EDGES,
+    PageQuery,
     PredictionAggregate,
     PublicPrediction,
     page_response,
@@ -26,6 +28,7 @@ from app.services.public_summary import NetworkSummary, RouteRisk
 # Immutable tuple storage has no per-row dict/fields-set. Pydantic validation still
 # covers every source row; only the selected <=50 rows become response models.
 PublicRow = namedtuple("PublicRow", PublicPrediction.model_fields)
+RetainedSnapshot = namedtuple("RetainedSnapshot", "rows summary expires")
 logger = logging.getLogger(__name__)
 
 
@@ -63,12 +66,42 @@ class PublicPopulation:
         self._lock, self._expires, self._failed_until = Lock(), 0, 0
         self._rows, self._summary = [], None
         self._snapshot = None
+        self._retained_cache = None
+
+    def _retained(self, snapshot=None):
+        snapshot = snapshot if snapshot is not None else self._retained_cache
+        if snapshot is None:
+            return None
+        watermark = snapshot[1].source_watermark
+        if (
+            watermark is None
+            or not 0 <= (datetime.now(timezone.utc) - watermark).total_seconds() <= 86400
+        ):
+            return None
+        if isinstance(snapshot, RetainedSnapshot):
+            return snapshot
+        # At most twenty existing immutable public rows; never retain a second
+        # complete population, feature frame or filter/search index.
+        rows = heapq.nsmallest(
+            20,
+            (entry[0] for entry in snapshot[0]),
+            key=lambda row: (-row.major_delay_probability, row.observation_id),
+        )
+        return RetainedSnapshot(rows, snapshot[1], snapshot[2])
+
+    def _metadata(self, snapshot):
+        return {
+            "snapshot_state": "retained" if isinstance(snapshot, RetainedSnapshot) else "available"
+        }
 
     def _ensure(self):
         cached = self._snapshot
         if cached is not None and time.monotonic() < min(self._expires, cached[2]):
             return cached
         if time.monotonic() < self._failed_until or not self._lock.acquire(blocking=False):
+            retained = self._retained(cached)
+            if retained is not None:
+                return retained
             raise DataAccessError("Current population temporarily unavailable")
         try:
             cached = self._snapshot
@@ -77,11 +110,11 @@ class PublicPopulation:
             model = self.model_getter()
             if model is None or (model.metadata.synthetic and not self.test_mode):
                 raise DataAccessError("Operational model unavailable")
+            self._retained_cache = self._retained(cached)
             self._rows, self._summary, self._snapshot = [], None, None
-            # The local fast-path reference otherwise retains the entire expired
-            # population while loading/scoring its replacement. Existing readers
-            # keep their own references; only unreachable retired objects are freed.
             cached = None
+            # Release the full population before loading its replacement. Retained
+            # reads are explicitly restricted to summary and the default first page.
             reclaim_unused_memory()
             started = time.monotonic()
             source_started = time.perf_counter()
@@ -115,6 +148,7 @@ class PublicPopulation:
                 )
                 self._expires = time.monotonic() + 300
                 self._snapshot = (self._rows, self._summary, self._expires)
+                self._retained_cache = None
                 return self._snapshot
             # Inference uses only the reviewed, fixed current-source feature contract.
             values = np.empty(len(frame), dtype=np.float64)
@@ -266,6 +300,7 @@ class PublicPopulation:
             self._rows, self._summary = result, summary
             self._expires = time.monotonic() + 300
             self._snapshot = (self._rows, self._summary, self._expires)
+            self._retained_cache = None
             log_memory("cache_ready")
             logger.info(
                 "public_population_cache rows=%d routes=%d duration_ms=%d total_ms=%d",
@@ -278,13 +313,26 @@ class PublicPopulation:
         except Exception:
             log_memory("failed")
             self._failed_until = time.monotonic() + 30
+            retained = self._retained(cached)
+            if retained is not None:
+                return retained
             raise
         finally:
             self._lock.release()
 
     def summary(self):
-        _, summary, _ = self._ensure()
-        return summary
+        snapshot = self._ensure()
+        summary = snapshot[1]
+        return summary.model_copy(
+            update={
+                **self._metadata(snapshot),
+                "source_age_seconds": (
+                    datetime.now(timezone.utc) - summary.source_watermark
+                ).total_seconds()
+                if summary.source_watermark
+                else None,
+            }
+        )
 
     @staticmethod
     def _check(query, rows):
@@ -298,7 +346,10 @@ class PublicPopulation:
             raise DataAccessError("Route mode metadata unavailable")
 
     def aggregate(self, query):
-        rows, summary, _ = self._ensure()
+        snapshot = self._ensure()
+        if isinstance(snapshot, RetainedSnapshot):
+            raise DataAccessError("Retained aggregates unavailable")
+        rows, summary, _ = snapshot
         self._check(query, rows)
         matches = row_matcher(query)
         counts, total, major, observed, top = [0] * 10, 0, 0, 0, None
@@ -316,6 +367,7 @@ class PublicPopulation:
                 observed += 1
                 top = delay if top is None else max(top, delay)
         return PredictionAggregate(
+            **self._metadata(snapshot),
             coverage="current_scoring_population",
             total=total,
             major_count=major,
@@ -328,7 +380,29 @@ class PublicPopulation:
         )
 
     def page(self, query):
-        rows, summary, _ = self._ensure()
+        snapshot = self._ensure()
+        if isinstance(snapshot, RetainedSnapshot):
+            if query.model_dump() != PageQuery().model_dump():
+                raise DataAccessError("Retained snapshot supports only the default first page")
+            summary = snapshot.summary
+            return page_response(
+                query,
+                total=summary.scored_count,
+                items=[PublicPrediction.model_validate(row._asdict()) for row in snapshot.rows],
+                coverage="current_scoring_population",
+                watermark=summary.source_watermark,
+                now=datetime.now(timezone.utc),
+                generated=summary.query_generated_at,
+                source_route_count=summary.route_count,
+            ).model_copy(
+                update={
+                    **self._metadata(snapshot),
+                    "population_summary": summary.model_copy(
+                        update=self._metadata(snapshot)
+                    ).model_dump(mode="json"),
+                }
+            )
+        rows, summary, _ = snapshot
         self._check(query, rows)
         matches = row_matcher(query)
 
@@ -357,4 +431,11 @@ class PublicPopulation:
             now=datetime.now(timezone.utc),
             generated=summary.query_generated_at,
             source_route_count=summary.route_count,
+        ).model_copy(
+            update={
+                **self._metadata(snapshot),
+                "population_summary": summary.model_copy(
+                    update=self._metadata(snapshot)
+                ).model_dump(mode="json"),
+            }
         )

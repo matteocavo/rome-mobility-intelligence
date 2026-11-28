@@ -131,3 +131,25 @@ estrapolare una garanzia sul cap di 50.000 righe o su concorrenza arbitraria.
 Restano necessari monitoraggio e comportamento fail-closed sui budget; nessun
 SLA real-time o garanzia assoluta di assenza di OOM. La verifica non ha eseguito
 nuove persistenze, cambi di piano, modello, credenziali o risorse Databricks/Neon.
+
+## Retention dello snapshot durante il refresh (PR #70)
+
+Benchmark offline (`scripts/retained_memory_probe.py`), WSL2 Ubuntu 24.04, cgroup v2
+`MemoryMax=512M`, `MemorySwapMax=0`, rete isolata, fixture sintetica di 27.449 osservazioni
+(dimensione della popolazione produttiva), 3 ripetizioni, nessun evento OOM.
+
+| Implementazione | Picco RSS | Delta rispetto alla baseline (~288 MB) |
+| --- | --- | --- |
+| Originale (`main`, senza retained) | 305,5–306,4 MB | ~18 MB |
+| Retention completa (dfaf2b3) | 337,7–338,0 MB | ~50 MB (+32 MB) |
+| Retention ridotta (top 20 righe + summary) | 306,1–306,4 MB | ~18 MB (pari all'originale) |
+
+La popolazione completa viene rilasciata prima del refresh. Lo snapshot retained serve solo
+summary e prima pagina predefinita; aggregati e pagine filtrate falliscono in modo esplicito
+(`DataAccessError`), senza presentare dati parziali come completi.
+
+Limiti: fixture e modello sintetici (non il modello di produzione), runtime WSL2 e non il
+container Render, baseline RSS (~288 MB) inferiore a quella osservata su Render (399–469 MiB),
+`memory.peak` del cgroup include la page cache (metrica primaria: RSS), run da 50.000 righe non
+completato (limite di dimensione della sonda). Il picco reale va confermato su Render dopo il
+deploy: il rischio P1 non è dichiarato definitivamente chiuso.

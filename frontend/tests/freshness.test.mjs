@@ -59,3 +59,10 @@ test('local reclassification runs at the next boundary without waiting another 3
   assert.equal(nextFreshnessCheck(watermark, start + 60000), 30000);
   assert.equal(nextFreshnessCheck(null, start), 30000);
 });
+
+
+test('five minute clock skew applies only to retained LKG and never grants LIVE',()=>{
+ assert.equal(classifyFreshness({watermark,source:'LKG',receivedAt:watermark,now:start-300000}).status,'STALE');
+ assert.equal(classifyFreshness({watermark,source:'LKG',receivedAt:watermark,now:start-300001}).status,'UNAVAILABLE');
+ assert.equal(classifyFreshness({watermark,source:'API',receivedAt:watermark,now:start-1}).status,'UNAVAILABLE');
+});

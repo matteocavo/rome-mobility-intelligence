@@ -40,7 +40,12 @@ feature override, raw inference payload o persistenza anonima. Le probabilità N
 sono rifiutate. La soglia deriva dai metadata del modello, non dal client.
 
 Un solo refresh per processo, cache in memoria 300 secondi, cooldown fallimento 30 s,
-nessun fallback a risultati scaduti. Prima del refresh la cache scaduta viene liberata.
+Il precedente snapshot validato rimane recuperabile durante il refresh e dopo un
+fallimento, solo entro 24 ore dal watermark sorgente. `snapshot_state=retained`
+lo distingue esplicitamente da `available`; timestamp e generazione non cambiano.
+Nessuna popolazione parziale viene pubblicata. Il primo lettore esegue il refresh
+sincrono; gli altri possono leggere lo snapshot conservato. A freddo, senza uno
+snapshot valido, resta il normale errore di indisponibilità.
 Budget elapsed verificato a fine elaborazione: 150 s; questo non è cancellazione
 preemptive della CPU sklearn. SQL ha il suo deadline F06. Nessun scheduler o keep-alive.
 Una richiesta concorrente al refresh riceve 503. Model/SQL non disponibili non
@@ -266,3 +271,32 @@ L'hardening finale sostituisce la misura storica ~403 MiB con confronti controll
 prima/dopo sullo stesso snapshot e processo a freddo. Vedere
 [PR 24 hardening](PR24_HARDENING.md): picchi ottimizzati 299,24-309,24 MiB sui due
 snapshot verificati, inferenza chunked e probabilita' esattamente equivalenti.
+
+
+## Browser startup and continuity
+
+The bundled LKG or a validated browser-retained snapshot renders before API reads.
+API reachability is distinct from scoring refresh and feed freshness. Neon history
+loads independently of scoring. Summary is read before the current page to avoid
+competing first-load refreshes; identical in-flight GETs are coalesced. Initial
+network/page aggregates share one read when their filter scopes match.
+
+Browser GETs perform one attempt, with no automatic retry or polling: current
+scoring/summary have a 135-second timeout (above the default 120-second SQL
+budget), independent catalog/history reads 15 seconds, explicit Gold reads retain
+45 seconds. User refresh is ignored while scoring is already loading. A browser
+abort cannot guarantee cancellation of server work; the backend single-refresh
+lock remains necessary. Runtime SQL timeout overrides above 120 seconds need
+separate alignment; this change does not modify deployment settings.
+
+Only the unfiltered first risk-sorted page and its coherent full-population
+summary can be stored under `rmi.public.snapshot.v1`. Public fields are
+allowlisted; no credentials, raw features, model artifacts or Neon history are
+stored. The record is limited to 256,000 UTF-8 bytes and expires after 24 hours
+from either acquisition or source timestamp. Invalid, future, mismatched or
+unreadable storage falls back to the distributed LKG. Storage failure never
+blocks API use. This optional local cache is not a durable data archive.
+
+Retaining the previous compact population increases peak refresh memory relative
+to discarding it. No additional background thread or SQL refresh is introduced;
+production RSS must be observed after an independently authorized deployment.

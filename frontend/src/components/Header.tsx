@@ -16,6 +16,8 @@ interface HeaderProps {
   onNavigate: (sectionId: string) => void;
   isFallback: boolean;
   backendOnline?: boolean;
+  apiReachable?: boolean | null;
+  scoringState?: 'updating' | 'available' | 'unavailable';
   dataStatus?: FreshnessState;
   unavailable?: boolean;
   degraded?: boolean;
@@ -34,6 +36,8 @@ export const Header: React.FC<HeaderProps> = ({
   onNavigate,
   isFallback,
   backendOnline = false,
+  apiReachable,
+  scoringState,
   dataStatus = 'UNAVAILABLE',
   unavailable,
   degraded = false,
@@ -44,15 +48,19 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const isChecking = requestInProgress || isWaking || isRefreshing;
-  const isConnected = backendOnline && !unavailable && !isChecking;
-  const statusLabel = isChecking ? t.status.checking
+  const independent = apiReachable !== undefined;
+  const isConnected = independent ? apiReachable === true : backendOnline && !unavailable && !isChecking;
+  const statusLabel = independent ? (apiReachable===true ? t.status.connected : apiReachable===false ? t.status.disconnected : t.status.unchecked) : isChecking ? t.status.checking
     : unavailable ? t.status.disconnected
       : degraded ? t.status.degraded
       : isConnected ? t.status.connected : t.status.unchecked;
-  const statusDot = unavailable && !isChecking
+  const statusDot = independent ? (apiReachable===true ? 'bg-[#10B981]' : apiReachable===false ? 'bg-[#8E001C]' : 'bg-[#FFB300]') : unavailable && !isChecking
     ? 'bg-[#8E001C]' : degraded ? 'bg-[#FFB300]' : isConnected ? 'bg-[#10B981]' : 'bg-[#FFB300]';
   const freshnessLabel = t.status.freshnessLabels[dataStatus];
   const statusBadges = <>
+    {scoringState && <span role="status" className="rounded border border-[#E5E7EB] px-1.5 py-0.5 text-[11px]">
+      {language==='it' ? ({updating:'Scoring in aggiornamento',available:'Scoring disponibile',unavailable:'Scoring non disponibile'}[scoringState]) : ({updating:'Scoring updating',available:'Scoring available',unavailable:'Scoring unavailable'}[scoringState])}
+    </span>}
     <span role="status" aria-label={`${t.status.connection}: ${statusLabel}`}
       className="flex min-w-0 items-center gap-1.5 rounded border border-[#E5E7EB] bg-[#F8F9FA] px-2 py-0.5 text-[11px] font-medium text-[#4B5563]">
       <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDot}`} />
