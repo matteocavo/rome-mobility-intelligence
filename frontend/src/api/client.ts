@@ -7,7 +7,7 @@ const APPROVED_ORIGIN = 'https://rome-mobility-intelligence-matteocavo.onrender.
 const configuredOrigin = import.meta.env?.VITE_PUBLIC_API_URL || APPROVED_ORIGIN;
 if (configuredOrigin.replace(/\/$/, '') !== APPROVED_ORIGIN) throw new Error('Invalid public API origin');
 const BASE_URL = import.meta.env?.DEV ? '' : APPROVED_ORIGIN;
-const ROUTES = new Set(['/public/analytics/observed','/public/route-map', '/public/routes', '/public/status', '/public/summary', '/public/predictions/current', '/public/predictions/history', '/public/predictions/current/aggregate', '/public/predictions/history/aggregate']);
+const ROUTES = new Set(['/public/analytics/observed','/public/route-map', '/public/routes', '/public/status', '/public/summary', '/public/predictions/current', '/public/predictions/history', '/public/predictions/current/aggregate', '/public/predictions/history/aggregate','/public/realtime/vehicles','/public/realtime/status']);
 const MAX_RESPONSE_BYTES = 256000;
 export class PublicApiError extends Error {
   constructor(readonly kind: 'unavailable' | 'response' | 'query', readonly transient = false) { super(kind); }
@@ -142,7 +142,29 @@ export function parseSummary(value: any) {
         ['early','minor','moderate','major','critical'].some(key => !Number.isInteger(value.observed_delay_distribution[key]) || value.observed_delay_distribution[key] < 0)) throw new PublicApiError('response');
     return value;
 }
+export interface RealtimeVehicle { id:string; route_id:string|null; trip_id:string|null; lat:number; lon:number; bearing:number|null; speed_mps:number|null; timestamp:number|null }
+export interface RealtimeSnapshot { state:'fresh'|'stale'; fetched_at:number; feed_timestamp:number|null; age_seconds:number; total_vehicles:number; returned_vehicles:number; route_ids:string[]; vehicles:RealtimeVehicle[] }
+const rtText=(v:unknown)=>typeof v==='string'&&v.length<=64?v:null;
+const rtNum=(v:unknown)=>typeof v==='number'&&Number.isFinite(v)?v:null;
+const rtTime=(v:unknown)=>typeof v==='string'?Date.parse(v)/1000:typeof v==='number'?v:NaN;
+export function parseRealtime(raw:any):RealtimeSnapshot {
+  if(raw?.source_kind!=='gtfs-realtime-vehicle-positions'||!['fresh','stale'].includes(raw.state)||!Array.isArray(raw.vehicles)||raw.vehicles.length>5000||
+     !Array.isArray(raw.route_ids)||raw.route_ids.length>5000||!Number.isFinite(raw.age_seconds)||!Number.isInteger(raw.total_vehicles)) throw new PublicApiError('response');
+  const fetched=rtTime(raw.fetched_at);
+  if(!Number.isFinite(fetched)) throw new PublicApiError('response');
+  const vehicles=raw.vehicles.map((v:any)=>{
+    if(typeof v?.id!=='string'||v.id.length>64||!Number.isFinite(v.lat)||Math.abs(v.lat)>90||!Number.isFinite(v.lon)||Math.abs(v.lon)>180) throw new PublicApiError('response');
+    return {id:v.id,route_id:rtText(v.route_id),trip_id:rtText(v.trip_id),lat:v.lat,lon:v.lon,bearing:rtNum(v.bearing),speed_mps:rtNum(v.speed_mps),timestamp:rtNum(rtTime(v.timestamp))};
+  });
+  const feed=raw.feed_timestamp==null?null:rtTime(raw.feed_timestamp);
+  return {state:raw.state,fetched_at:fetched,feed_timestamp:Number.isFinite(feed as number)?feed:null,age_seconds:raw.age_seconds,total_vehicles:raw.total_vehicles,
+    returned_vehicles:vehicles.length,route_ids:raw.route_ids.filter((r:unknown)=>typeof r==='string'&&r.length<=32),vehicles};
+}
 export const api = {
+  async getRealtimeVehicles(route?:string):Promise<RealtimeSnapshot> {
+    if(route!==undefined&&!/^[A-Za-z0-9._-]{1,32}$/.test(route)) throw new PublicApiError('query');
+    return parseRealtime(await publicGet('/public/realtime/vehicles',route?new URLSearchParams({route_id:route}):undefined,undefined,true));
+  },
   getBaseUrl: () => APPROVED_ORIGIN,
   async getRouteMap(route:string,trip:string):Promise<[number,number][]> {
     const raw=await publicGet('/public/route-map',new URLSearchParams({route,trip}));

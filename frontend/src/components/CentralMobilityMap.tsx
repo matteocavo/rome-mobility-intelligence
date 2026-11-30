@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useMemo } from 'react';
+import React, { useEffect, useRef, useMemo, useState } from 'react';
 import L from 'leaflet';
 import { observedDelay } from '../api/presentation';
 import { CurrentPrediction } from '../types/api';
@@ -17,6 +17,8 @@ import {
   X,
 } from 'lucide-react';
 import { Translations, Language } from '../i18n/translations';
+import { useRealtimeVehicles } from '../realtime/useRealtimeVehicles';
+import { RealtimePanel } from '../realtime/RealtimePanel';
 
 interface CentralMobilityMapProps {
   predictions: CurrentPrediction[];
@@ -51,6 +53,11 @@ export const CentralMobilityMap: React.FC<CentralMobilityMapProps> = ({
   const mapInstanceRef = useRef<L.Map | null>(null);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
   const routeLayerRef = useRef<L.Polyline | null>(null);
+  const realtimeLayerRef = useRef<L.LayerGroup | null>(null);
+  const [rtEnabled, setRtEnabled] = useState(true);
+  const [rtLine, setRtLine] = useState('');
+  const [mapVisible, setMapVisible] = useState(true);
+  const realtime = useRealtimeVehicles(rtEnabled, mapVisible, rtLine || undefined);
 
   // Filter predictions by mode and selected line
   const activePredictions = useMemo(() => {
@@ -143,6 +150,36 @@ export const CentralMobilityMap: React.FC<CentralMobilityMapProps> = ({
       };
     }
   }, []);
+
+  // Realtime layer: separate from ML markers; never touches zoom or centre.
+  useEffect(() => {
+    const el = mapContainerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver(([entry]) => setMapVisible(entry.isIntersecting));
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    if (!realtimeLayerRef.current || !map.hasLayer(realtimeLayerRef.current)) {
+      realtimeLayerRef.current = L.layerGroup().addTo(map);
+    }
+    const layer = realtimeLayerRef.current;
+    layer.clearLayers();
+    if (!rtEnabled || !realtime.snapshot) return;
+    const stale = realtime.snapshot.state === 'stale' || realtime.status === 'stale';
+    for (const v of realtime.snapshot.vehicles) {
+      const marker = L.circleMarker([v.lat, v.lon], {
+        radius: 4, weight: 1.5, color: '#374151', fillColor: stale ? '#D1D5DB' : '#9CA3AF', fillOpacity: 0.85,
+        interactive: true, pane: 'markerPane',
+      });
+      marker.bindPopup(`<strong>${escapeHtml(v.route_id ?? '—')}</strong> · ${escapeHtml(v.id)}` +
+        (v.speed_mps === null ? '' : `<br/>${Math.round(v.speed_mps * 3.6)} km/h`), { closeButton: false });
+      marker.addTo(layer);
+    }
+  }, [rtEnabled, realtime.snapshot, realtime.status]);
 
   // Update Markers, Polylines and Bounds whenever activePredictions or selectedLine changes
   useEffect(() => {
@@ -288,8 +325,8 @@ export const CentralMobilityMap: React.FC<CentralMobilityMapProps> = ({
   return (
     <div className="mb-8">
       <p role="note" className="text-xs text-[#4B5563] mb-2">{language === 'it'
-        ? 'Fermate reali da GTFS statico. Geometria della corsa nel dettaglio linea, se abbinata. Posizioni veicolo non disponibili.'
-        : 'Real static GTFS stops. Trip geometry in route details where matched. Vehicle positions unavailable.'}</p>
+        ? 'Fermate reali da GTFS statico. Geometria della corsa nel dettaglio linea, se abbinata. Le posizioni reali (grigio) provengono dal feed GTFS-Realtime, separate dalle stime ML.'
+        : 'Real static GTFS stops. Trip geometry in route details where matched. Live positions (grey) come from the GTFS-Realtime feed, separate from ML estimates.'}</p>
       {/* Home Split Canvas: Large Map on Left + Synchronized Transport Panel on Right */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
         {/* LEFT: Central Leaflet Map (7 or 8 columns on large screens) */}
@@ -375,6 +412,12 @@ export const CentralMobilityMap: React.FC<CentralMobilityMapProps> = ({
             <span>{language === 'it'
               ? `${mappedStops.length} fermate GTFS · pagina corrente · numero = sequenza, non cluster`
               : `${mappedStops.length} GTFS stops · current page · number = sequence, not cluster`}</span>
+            {rtEnabled && realtime.snapshot && (
+              <>
+                <span className="inline-block w-2.5 h-2.5 rounded-full border border-[#374151] bg-[#9CA3AF]" aria-hidden="true" />
+                <span>{language === 'it' ? 'Veicolo (feed realtime)' : 'Vehicle (realtime feed)'}</span>
+              </>
+            )}
           </div>
         </div>
 
@@ -606,6 +649,16 @@ export const CentralMobilityMap: React.FC<CentralMobilityMapProps> = ({
 
         </div>
       </div>
+      <RealtimePanel
+        language={language}
+        enabled={rtEnabled}
+        onToggle={setRtEnabled}
+        line={rtLine}
+        onLine={setRtLine}
+        snapshot={realtime.snapshot}
+        status={realtime.status}
+        onRefresh={realtime.refresh}
+      />
     </div>
   );
 };
