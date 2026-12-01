@@ -23,11 +23,18 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
+def persist_error(status, code, message, **extra):
+    """Fixed, allowlisted error_code + fixed message; never exception text."""
+    return HTTPException(status, {"error_code": code, "message": message, **extra})
+
+
 async def persistence_enabled(request: Request):
     if not request.app.state.settings.enable_prediction_persistence:
-        raise HTTPException(503, "Prediction persistence is disabled")
+        raise persist_error(503, "persistence_disabled", "Prediction persistence is disabled")
     if not request.app.state.database.configured:
-        raise HTTPException(503, "Application database is not configured")
+        raise persist_error(
+            503, "database_not_configured", "Application database is not configured"
+        )
     async for chunk in request.stream():
         if chunk:
             raise HTTPException(422, "Only a bounded limit query parameter is accepted")
@@ -62,28 +69,60 @@ def persist_current(
     )
     try:
         return service.run(query.limit)
-    except (DatabaseTimeout, QueryTimeoutError):
-        logger.warning("persistence_query_timeout")
-        raise HTTPException(504, "Prediction persistence query timeout") from None
+    except DatabaseTimeout:
+        logger.warning("persistence_query_timeout error_code=%s", "neon_timeout")
+        raise persist_error(
+            504, "neon_timeout", "Prediction persistence query timeout"
+        ) from None
+    except QueryTimeoutError:
+        logger.warning(
+            "persistence_query_timeout error_code=%s", "databricks_query_timeout"
+        )
+        raise persist_error(
+            504, "databricks_query_timeout", "Prediction persistence query timeout"
+        ) from None
     except DataQuotaExhaustedError:
-        logger.warning("persistence_quota_exhausted")
+        logger.warning(
+            "persistence_quota_exhausted error_code=%s", DataQuotaExhaustedError.error_code
+        )
         raise HTTPException(
             503,
             {"error_code": DataQuotaExhaustedError.error_code,
              "message": DataQuotaExhaustedError.public_message},
         ) from None
-    except (DatabaseUnavailable, DataAccessError):
-        logger.warning("persistence_unavailable")
-        raise HTTPException(503, "Prediction persistence temporarily unavailable") from None
-    except PersistenceFreshnessError:
-        logger.warning("persistence_source_age_rejected")
-        raise HTTPException(422, "Source snapshot must be between 0 and 7200 seconds old") from None
+    except DatabaseUnavailable:
+        logger.warning("persistence_unavailable error_code=%s", "neon_unavailable")
+        raise persist_error(
+            503, "neon_unavailable", "Prediction persistence temporarily unavailable"
+        ) from None
+    except DataAccessError:
+        logger.warning("persistence_unavailable error_code=%s", "databricks_unavailable")
+        raise persist_error(
+            503, "databricks_unavailable", "Prediction persistence temporarily unavailable"
+        ) from None
+    except PersistenceFreshnessError as error:
+        logger.warning(
+            "persistence_source_age_rejected error_code=%s", f"source_snapshot_{error.reason}"
+        )
+        extra = {"age_bucket": error.age_bucket} if error.age_bucket else {}
+        raise persist_error(
+            422,
+            f"source_snapshot_{error.reason}",
+            "Source snapshot must be between 0 and 7200 seconds old",
+            **extra,
+        ) from None
     except (ValueError, TypeError, KeyError):
-        logger.warning("persistence_contract_rejected")
-        raise HTTPException(422, "Current scoring contract is invalid") from None
+        logger.warning(
+            "persistence_contract_rejected error_code=%s", "scoring_contract_invalid"
+        )
+        raise persist_error(
+            422, "scoring_contract_invalid", "Current scoring contract is invalid"
+        ) from None
     except Exception:
-        logger.error("persistence_unavailable")
-        raise HTTPException(503, "Prediction persistence temporarily unavailable") from None
+        logger.error("persistence_unavailable error_code=%s", "internal_error")
+        raise persist_error(
+            503, "internal_error", "Prediction persistence temporarily unavailable"
+        ) from None
 
 
 def history_query(request: Request) -> HistoryQuery:

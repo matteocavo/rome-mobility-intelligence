@@ -18,14 +18,29 @@ PERSISTENCE_MAX_SOURCE_AGE_SECONDS = 7200
 class PersistenceFreshnessError(ValueError):
     """Source is outside the historical batch persistence admission window."""
 
+    def __init__(self, message, *, reason="stale", age_bucket=None):
+        super().__init__(message)
+        self.reason = reason  # "stale" | "future"
+        self.age_bucket = age_bucket  # coarse, fixed vocabulary; never a raw timestamp
+
+
+def source_age_bucket(age):
+    # Fixed vocabulary only, so it is safe in responses and Actions logs.
+    if age <= 21600:
+        return "2-6h"
+    return "6-24h" if age <= 86400 else ">24h"
+
 
 def validate_persistence_freshness(records, now):
     # Check actual source times, never inference/query time or the frontend threshold.
     for record in records:
         age = now.timestamp() - record.source_feed_timestamp
         if not 0 <= age <= PERSISTENCE_MAX_SOURCE_AGE_SECONDS:
+            future = age < 0
             raise PersistenceFreshnessError(
-                "Source snapshot is outside the batch persistence window"
+                "Source snapshot is outside the batch persistence window",
+                reason="future" if future else "stale",
+                age_bucket=None if future else source_age_bucket(age),
             )
 
 

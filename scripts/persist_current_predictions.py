@@ -52,6 +52,25 @@ SAFE_CATEGORIES = frozenset(
     }
 )
 QUOTA_ERROR_CODE = "databricks_daily_quota_exhausted"
+# Fixed server-side codes (app/api/routes/history.py). Anything else is "unknown_error_code".
+# The code names the failing component only where the server saw that exception class;
+# a bare 502/503/504 without a code is NOT attributed to any component.
+SAFE_ERROR_CODES = frozenset(
+    {
+        "persistence_disabled",
+        "database_not_configured",
+        "neon_timeout",
+        "neon_unavailable",
+        "databricks_query_timeout",
+        "databricks_unavailable",
+        QUOTA_ERROR_CODE,
+        "source_snapshot_stale",
+        "source_snapshot_future",
+        "scoring_contract_invalid",
+        "internal_error",
+    }
+)
+SAFE_AGE_BUCKETS = frozenset({"2-6h", "6-24h", ">24h"})
 SAFE_PATHS = frozenset(
     {"/health", "/ready", "/predictions/current/persist?limit=100", "/predictions/history?limit=10"}
 )
@@ -89,12 +108,27 @@ def safe_status(status):
     return status if type(status) is int and (status == 0 or 100 <= status <= 599) else 0
 
 
+def safe_error_code(code):
+    return code if type(code) is str and code in SAFE_ERROR_CODES else None
+
+
+def safe_age_bucket(bucket):
+    return bucket if type(bucket) is str and bucket in SAFE_AGE_BUCKETS else None
+
+
 def safe_path(path):
     return path if type(path) is str and path in SAFE_PATHS else None
 
 
 class OrchestrationError(RuntimeError):
-    def __init__(self, stage, *, path=None, status=None, category=None):
+    def __init__(self, stage, *, path=None, status=None, category=None, error_code=None,
+                 age_bucket=None, attempts=None):
+        self.error_code = (
+            "unknown_error_code" if error_code == "unknown_error_code"
+            else safe_error_code(error_code)
+        )
+        self.age_bucket = safe_age_bucket(age_bucket)
+        self.attempts = attempts if type(attempts) is int and 0 <= attempts <= 10 else None
         self.stage = safe_stage(stage)
         self.path = safe_path(path)
         self.status = safe_status(status)
@@ -191,20 +225,21 @@ class Client:
                     )
                 return response.status, value
         except urllib.error.HTTPError as error:
-            # Only the fixed, allowlisted quota code is retained; never the body itself.
-            quota = False
-            if error.code == 503:
-                try:
-                    body = json.loads(error.read(4097)[:4096])
-                    detail = body.get("detail") if isinstance(body, dict) else None
-                    quota = (
-                        isinstance(detail, dict)
-                        and detail.get("error_code") == QUOTA_ERROR_CODE
-                    )
-                except Exception:
-                    quota = False
+            # Only allowlisted fixed values are retained; never the body itself.
+            info = None
+            try:
+                body = json.loads(error.read(4097)[:4096])
+                detail = body.get("detail") if isinstance(body, dict) else None
+                if isinstance(detail, dict):
+                    code = safe_error_code(detail.get("error_code"))
+                    info = {"error_code": code or "unknown_error_code"}
+                    bucket = safe_age_bucket(detail.get("age_bucket"))
+                    if bucket:
+                        info["age_bucket"] = bucket
+            except Exception:
+                info = None
             error.close()
-            return error.code, ({"error_code": QUOTA_ERROR_CODE} if quota else None)
+            return error.code, info
         except (TimeoutError, socket.timeout):
             return 0, None
         except urllib.error.URLError as error:
@@ -258,14 +293,26 @@ class Client:
             status, data = self.request(
                 "/predictions/current/persist?limit=100", method="POST", timeout=140
             )
+            info = data if isinstance(data, dict) and status != 200 else {}
+            error_code = safe_error_code(info.get("error_code"))
+            if info.get("error_code") and error_code is None:
+                error_code = "unknown_error_code"
+            age_bucket = safe_age_bucket(info.get("age_bucket"))
+            # Retry semantics are unchanged: only 0/503/504, and never the quota 503.
+            retryable = status in {0, 503, 504}
             # No upstream body/header, URL, key or exception text in Actions logs.
-            print(json.dumps({
+            event = {
                 "stage": "persistence", "attempt": attempt + 1,
                 "status": safe_status(status),
                 "category": "success" if status == 200 else classify_status(status),
                 "elapsed_ms": max(0, round((self.clock() - started) * 1000)),
-                "retry_delay_seconds": delay if status in {0, 503, 504} else 0,
-            }), file=sys.stderr)
+                "retry_delay_seconds": delay if retryable and attempt < 2 else 0,
+            }
+            if error_code:
+                event["error_code"] = error_code
+            if age_bucket:
+                event["age_bucket"] = age_bucket
+            print(json.dumps(event), file=sys.stderr)
             if status == 200:
                 values = [data.get(k) for k in ("rows_evaluated", "rows_inserted", "rows_existing")]
                 if (
@@ -290,34 +337,22 @@ class Client:
                     except OrchestrationError:
                         summary["history_followup_ok"] = False
                 return summary
-            if (
-                status == 503
-                and isinstance(data, dict)
-                and data.get("error_code") == QUOTA_ERROR_CODE
-            ):
+            path = "/predictions/current/persist?limit=100"
+            if status == 503 and error_code == QUOTA_ERROR_CODE:
                 # Daily quota stays exhausted until reset: retrying only burns Actions time.
-                self._record_failure(
-                    "persistence",
-                    "/predictions/current/persist?limit=100",
-                    status,
-                    QUOTA_ERROR_CODE,
-                )
+                self._record_failure("persistence", path, status, QUOTA_ERROR_CODE)
                 raise OrchestrationError(
-                    "persistence",
-                    path="/predictions/current/persist?limit=100",
-                    status=status,
-                    category=QUOTA_ERROR_CODE,
+                    "persistence", path=path, status=status, category=QUOTA_ERROR_CODE,
+                    error_code=error_code, attempts=attempt + 1,
                 )
-            self._record_failure("persistence", "/predictions/current/persist?limit=100", status)
-            if status not in {0, 503, 504} or attempt == 2:
+            self._record_failure("persistence", path, status)
+            if not retryable or attempt == 2:
                 category = classify_status(status)
                 if status in (401, 403):
                     category = "authentication_or_authorization"
                 raise OrchestrationError(
-                    "persistence",
-                    path="/predictions/current/persist?limit=100",
-                    status=status,
-                    category=category,
+                    "persistence", path=path, status=status, category=category,
+                    error_code=error_code, age_bucket=age_bucket, attempts=attempt + 1,
                 )
             self.sleep(delay)
         self._record_failure("persistence", "/predictions/current/persist?limit=100", 0)
@@ -326,22 +361,78 @@ class Client:
         )
 
 
+def write_step_summary(error=None, result=None, env=os.environ):
+    """Append a fixed-vocabulary Markdown table to GITHUB_STEP_SUMMARY (no body/URL/key)."""
+    target = env.get("GITHUB_STEP_SUMMARY")
+    if not target:
+        return
+    rows = [("Outcome", "failure" if error else "success")]
+    if error:
+        rows += [
+            ("Stage", error.stage),
+            ("HTTP status", error.status),
+            ("Category", error.category),
+            ("error_code", error.error_code or "none reported by the API"),
+        ]
+        if error.age_bucket:
+            rows.append(("Source age bucket", error.age_bucket))
+        if error.attempts:
+            rows.append(("Persist attempts", error.attempts))
+        rows.append(("Origin", ORIGIN_NOTES.get(error.error_code, ORIGIN_UNKNOWN)))
+    elif result:
+        rows += [(k, result[k]) for k in (
+            "status", "rows_evaluated", "rows_inserted", "rows_existing", "retry_count"
+        ) if k in result]
+    text = "### Persist current predictions\n\n| Field | Value |\n|---|---|\n"
+    text += "".join(f"| {k} | {v} |\n" for k, v in rows)
+    try:
+        with open(target, "a", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+    except OSError:
+        pass
+
+
+ORIGIN_UNKNOWN = "Not determined: no error_code from the API (cold start, proxy or older server)."
+ORIGIN_NOTES = {
+    "persistence_disabled": "Application configuration (persistence flag off).",
+    "database_not_configured": "Application configuration (database URL missing).",
+    "neon_timeout": "Neon query timeout.",
+    "neon_unavailable": "Neon connection/query failure.",
+    "databricks_query_timeout": "Databricks query timeout (source read).",
+    "databricks_unavailable": "Databricks data access failure; specific cause not determined.",
+    QUOTA_ERROR_CODE: "Databricks Free daily quota.",
+    "source_snapshot_stale": (
+        "Source scoring table not refreshed within 7200 s; "
+        "upstream refresh cause not determined here."
+    ),
+    "source_snapshot_future": "Source timestamp in the future (clock/data issue).",
+    "scoring_contract_invalid": "Application: scoring contract rejected the source rows.",
+    "internal_error": "Application: unclassified server error.",
+    "unknown_error_code": "Code outside the client allowlist (server newer than client?).",
+}
+
+
 def main():
     client = None
     try:
         client = Client(
             os.environ.get("RMI_API_BASE_URL", ""), os.environ.get("RMI_SERVICE_API_KEY", "")
         )
-        print(json.dumps(client.run(history=os.environ.get("RMI_FETCH_HISTORY") == "true")))
+        result = client.run(history=os.environ.get("RMI_FETCH_HISTORY") == "true")
+        write_step_summary(result=result)
+        print(json.dumps(result))
     except OrchestrationError as error:
         detail = {
             "stage": safe_stage(error.stage),
             "path": safe_path(error.path),
             "status": safe_status(error.status),
             "category": safe_category(error.category, safe_status(error.status)),
+            "error_code": error.error_code,
+            "age_bucket": error.age_bucket,
         }
         detail = {k: v for k, v in detail.items() if v is not None}
         print(json.dumps(detail), file=sys.stderr)
+        write_step_summary(error=error)
         raise SystemExit(f"Prediction orchestration failed: {safe_stage(error.stage)}") from None
     except Exception:
         raise SystemExit("Prediction orchestration failed: internal") from None

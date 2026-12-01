@@ -128,3 +128,120 @@ def test_attempt_diagnostics_stop_after_eventual_idempotent_success(capsys):
     events = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
     assert [event["status"] for event in events] == [503, 200]
     assert events[-1]["retry_delay_seconds"] == 0
+
+
+# --- error_code / age_bucket / Step Summary (Phase 1) ---
+from scripts import persist_current_predictions as module  # noqa: E402
+from tests.test_actions_scheduler import KEY, READY, SUMMARY, client_with, http_error  # noqa: E402
+
+CODES = sorted(module.SAFE_ERROR_CODES)
+
+
+def coded_body(code, **extra):
+    return json.dumps({"detail": {"error_code": code, "message": "SECRET-text", **extra}}).encode()
+
+
+@pytest.mark.parametrize("code", CODES)
+def test_request_exposes_every_allowlisted_code(code):
+    client = Client("https://api.example.org", KEY, sleep=Mock())
+    client.opener = Mock(open=Mock(side_effect=http_error(422, coded_body(code))))
+    assert client.request("/x", method="POST") == (422, {"error_code": code})
+
+
+@pytest.mark.parametrize("code", ["SECRET-code", "drop table", "", 5])
+def test_request_maps_unlisted_code_to_unknown(code):
+    client = Client("https://api.example.org", KEY, sleep=Mock())
+    client.opener = Mock(open=Mock(side_effect=http_error(503, coded_body(code))))
+    assert client.request("/x", method="POST") == (503, {"error_code": "unknown_error_code"})
+
+
+@pytest.mark.parametrize("bucket,expected", [("2-6h", "2-6h"), ("weird", None)])
+def test_age_bucket_is_allowlisted(bucket, expected):
+    client = Client("https://api.example.org", KEY, sleep=Mock())
+    client.opener = Mock(open=Mock(side_effect=http_error(
+        422, coded_body("source_snapshot_stale", age_bucket=bucket))))
+    _, info = client.request("/x", method="POST")
+    assert info.get("age_bucket") == expected
+
+
+def test_stale_422_not_retried_and_carries_code_and_bucket(capsys):
+    client = client_with([(200, {"status": "ok"}), (200, READY),
+                          (422, {"error_code": "source_snapshot_stale", "age_bucket": "6-24h"})])
+    with pytest.raises(OrchestrationError) as caught:
+        client.run()
+    assert (caught.value.error_code, caught.value.age_bucket, caught.value.attempts) == (
+        "source_snapshot_stale", "6-24h", 1)
+    event = json.loads(capsys.readouterr().err.splitlines()[-1])
+    assert event["error_code"] == "source_snapshot_stale" and event["age_bucket"] == "6-24h"
+
+
+def test_retry_semantics_unchanged_for_coded_503():
+    client = client_with([(200, {"status": "ok"}), (200, READY),
+                          *[(503, {"error_code": "internal_error"})] * 3])
+    with pytest.raises(OrchestrationError) as caught:
+        client.run()
+    assert client.request.call_count == 5 and caught.value.attempts == 3
+    assert [c.args[0] for c in client.sleep.call_args_list] == [30, 60]
+
+
+def test_error_constructor_sanitizes_code_bucket_attempts():
+    e = OrchestrationError("persistence", error_code="SECRET", age_bucket="x", attempts=999)
+    assert (e.error_code, e.age_bucket, e.attempts) == (None, None, None)
+
+
+def test_step_summary_failure_has_no_secrets(tmp_path):
+    target = tmp_path / "s.md"
+    error = OrchestrationError("persistence", path="https://private.example/SECRET", status=503,
+                               category="server_unavailable_or_timeout",
+                               error_code="databricks_unavailable", attempts=3)
+    module.write_step_summary(error=error, env={"GITHUB_STEP_SUMMARY": str(target)})
+    text = target.read_text(encoding="utf-8")
+    assert "databricks_unavailable" in text and "Persist attempts | 3" in text
+    assert "SECRET" not in text and "private.example" not in text
+
+
+def test_step_summary_uncoded_failure_not_attributed(tmp_path):
+    target = tmp_path / "s.md"
+    error = OrchestrationError("persistence", status=503, category="server_unavailable_or_timeout")
+    module.write_step_summary(error=error, env={"GITHUB_STEP_SUMMARY": str(target)})
+    text = target.read_text(encoding="utf-8")
+    assert "Not determined" in text and "Databricks" not in text.replace("Databricks-", "")
+
+
+def test_step_summary_success_and_absent_env(tmp_path):
+    target = tmp_path / "s.md"
+    module.write_step_summary(result=SUMMARY, env={"GITHUB_STEP_SUMMARY": str(target)})
+    assert "success" in target.read_text(encoding="utf-8")
+    module.write_step_summary(result=SUMMARY, env={})  # no-op, no error
+    # a directory target raises OSError, which must be ignored
+    module.write_step_summary(error=None, env={"GITHUB_STEP_SUMMARY": str(tmp_path)})
+
+
+def test_main_detail_includes_code_and_writes_summary(monkeypatch, capsys, tmp_path):
+    target = tmp_path / "s.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(target))
+    error = OrchestrationError("persistence", status=422, category="http_4xx",
+                               error_code="source_snapshot_stale", age_bucket="2-6h")
+    monkeypatch.setattr(module, "Client", Mock(return_value=Mock(run=Mock(side_effect=error))))
+    with pytest.raises(SystemExit):
+        module.main()
+    detail = json.loads(capsys.readouterr().err)
+    assert detail["error_code"] == "source_snapshot_stale" and detail["age_bucket"] == "2-6h"
+    assert "source_snapshot_stale" in target.read_text(encoding="utf-8")
+
+
+def test_unknown_error_code_is_preserved_to_summary(tmp_path):
+    error = module.OrchestrationError(
+        "persist", path="/predictions/current/persist", status=503,
+        error_code="unknown_error_code",
+    )
+    assert error.error_code == "unknown_error_code"
+    target = tmp_path / "s.md"
+    module.write_step_summary(error=error, env={"GITHUB_STEP_SUMMARY": str(target)})
+    assert "unknown_error_code" in target.read_text(encoding="utf-8")
+    assert module.OrchestrationError("persist", error_code="evil").error_code is None
+
+
+def test_databricks_unavailable_note_is_not_categorical():
+    note = module.ORIGIN_NOTES["databricks_unavailable"]
+    assert "not quota" not in note and "not determined" in note

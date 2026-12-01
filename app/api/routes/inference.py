@@ -27,7 +27,7 @@ ERRORS = {
     400: {"description": "Semantically invalid input"},
     413: {"description": "Batch exceeds configured limit"},
     422: {"description": "Invalid schema or feature contract"},
-    503: {"description": "Model or scoring source unavailable"},
+    503: {"description": "Model or scoring source unavailable (persist: error_code in detail)"},
     504: {"description": "Databricks query deadline exceeded"},
 }
 
