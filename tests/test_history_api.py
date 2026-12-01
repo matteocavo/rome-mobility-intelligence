@@ -237,7 +237,9 @@ def test_stale_batch_rejected_without_database_write(history_api, age):
     api.app.state.history_repository = repo
     response = api.post("/predictions/current/persist?limit=2")
     assert response.status_code == 422
-    assert "7200" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert detail["error_code"] == "source_snapshot_stale"
+    assert "7200" in detail["message"] and detail["age_bucket"] in {"2-6h", "6-24h", ">24h"}
     repo.insert_batch.assert_not_called()
     assert database.rows == {}
 
@@ -276,3 +278,71 @@ def test_one_row_batch_preserves_source_and_readback(history_api):
     history = api.get("/predictions/history?limit=1")
     assert history.status_code == 200
     assert history.json()["predictions"][0]["source_feed_timestamp"] == feed
+
+
+@pytest.mark.parametrize(
+    "error,status,code",
+    [
+        (DataAccessError("private"), 503, "databricks_unavailable"),
+        (QueryTimeoutError("private"), 504, "databricks_query_timeout"),
+        (ValueError("private"), 422, "scoring_contract_invalid"),
+        (RuntimeError("private"), 503, "internal_error"),
+        (DataQuotaExhaustedError("private"), 503, "databricks_daily_quota_exhausted"),
+    ],
+)
+def test_source_failures_carry_safe_error_code(history_api, error, status, code):
+    api, _ = history_api
+    api.app.state.current_repository.latest.side_effect = error
+    response = api.post("/predictions/current/persist")
+    assert response.status_code == status
+    assert response.json()["detail"]["error_code"] == code and "private" not in response.text
+
+
+@pytest.mark.parametrize(
+    "error,status,code",
+    [(DatabaseUnavailable("private"), 503, "neon_unavailable"),
+     (DatabaseTimeout("private"), 504, "neon_timeout")],
+)
+def test_neon_failures_carry_safe_error_code(history_api, error, status, code):
+    api, _ = history_api
+    repo = Mock()
+    repo.insert_batch.side_effect = error
+    api.app.state.history_repository = repo
+    response = api.post("/predictions/current/persist")
+    assert response.status_code == status and response.json()["detail"]["error_code"] == code
+
+
+def test_future_watermark_is_scoring_contract_invalid(history_api):
+    api, _ = history_api
+    # A future watermark is rejected earlier, by the scoring contract (unchanged behaviour).
+    source = api.app.state.current_repository.latest.return_value
+    source["feed_timestamp"] = int(datetime.now(timezone.utc).timestamp()) + 600
+    detail = api.post("/predictions/current/persist?limit=2").json()["detail"]
+    assert detail["error_code"] == "scoring_contract_invalid"
+
+
+def test_persistence_disabled_code(history_api):
+    api, _ = history_api
+    api.app.state.settings.enable_prediction_persistence = False
+    detail = api.post("/predictions/current/persist").json()["detail"]
+    assert detail["error_code"] == "persistence_disabled"
+
+
+def test_database_not_configured_code(history_api):
+    api, _ = history_api
+    api.app.state.settings.database_url = SecretStr("")
+    detail = api.post("/predictions/current/persist").json()["detail"]
+    assert detail["error_code"] == "database_not_configured"
+
+
+def test_error_code_is_in_standard_log_message(history_api, caplog):
+    import logging
+
+    api, _ = history_api
+    repo = Mock()
+    repo.insert_batch.side_effect = DatabaseUnavailable("private-detail")
+    api.app.state.history_repository = repo
+    with caplog.at_level(logging.WARNING):
+        api.post("/predictions/current/persist")
+    assert "error_code=neon_unavailable" in caplog.text
+    assert "private-detail" not in caplog.text

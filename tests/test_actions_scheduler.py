@@ -346,8 +346,8 @@ def quota_body():
     (503, json.dumps({"detail": "Scoring source temporarily unavailable"}).encode(), None),
     (503, b"not-json", None),
     (503, b"x" * 9000, None),
-    (504, quota_body(), None),
-    (422, quota_body(), None),
+    (504, quota_body(), QUOTA),  # code kept; client acts on it only for 503
+    (422, quota_body(), QUOTA),
 ])
 def test_http_error_exposes_only_the_quota_marker(code, body, expected):
     client = Client("https://api.example.org", KEY, sleep=Mock())

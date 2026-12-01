@@ -83,7 +83,12 @@ def test_diagnostic_stage_and_public_422_unchanged(
     with caplog.at_level(logging.WARNING):
         response = api.post("/predictions/current/persist?limit=2")
     assert response.status_code == 422
-    assert response.json() == {"detail": "Current scoring contract is invalid"}
+    assert response.json() == {
+        "detail": {
+            "error_code": "scoring_contract_invalid",
+            "message": "Current scoring contract is invalid",
+        }
+    }
     details = events(caplog)
     assert len(details) == 1
     assert details[0]["stage"] == expected and details[0]["exception_type"] == kind
@@ -162,7 +167,10 @@ def test_freshness_response_remains_separate(history_api, caplog):
     with caplog.at_level(logging.WARNING):
         response = api.post("/predictions/current/persist?limit=2")
     assert response.status_code == 422
-    assert response.json() == {"detail": "Source snapshot must be between 0 and 7200 seconds old"}
+    detail = response.json()["detail"]
+    assert detail["error_code"] == "source_snapshot_stale"
+    assert detail["message"] == "Source snapshot must be between 0 and 7200 seconds old"
+    assert set(detail) == {"error_code", "message", "age_bucket"}
     assert events(caplog) == [] and database.rows == {}
 
 
