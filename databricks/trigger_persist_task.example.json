@@ -1,0 +1,12 @@
+{
+  "_note": "NOT APPLIED. Example fragment for the downstream refresh job; <WORKSPACE_HOME> is the workspace notebooks prefix.",
+  "task_key": "trigger_persist_14",
+  "depends_on": [{"task_key": "operational_gold_13"}],
+  "run_if": "ALL_SUCCESS",
+  "timeout_seconds": 120,
+  "notebook_task": {
+    "notebook_path": "<WORKSPACE_HOME>/notebooks/14_trigger_persist_workflow",
+    "source": "WORKSPACE",
+    "base_parameters": {"source_run_id": "{{job.run_id}}"}
+  }
+}

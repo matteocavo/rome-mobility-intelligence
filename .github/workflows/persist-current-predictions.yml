@@ -1,9 +1,15 @@
 name: Persist current predictions (zero-cost fallback)
+run-name: Persist current predictions (source run ${{ inputs.source_run_id || 'manual' }})
 on:
-  schedule:
-    # UTC, off the hour; change reviewed cron to change cadence. No keep-alive pings.
-    - cron: '40 1-23/3 * * *'
+  # Event-driven: dispatched by the downstream refresh job after its last task succeeds.
+  # No cron here on purpose: cron plus event would double-trigger. Manual dispatch stays available.
   workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: 'Run id of the refresh job that triggered this dispatch (traceability only)'
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
 concurrency:
