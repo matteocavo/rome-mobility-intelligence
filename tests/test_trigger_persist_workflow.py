@@ -129,3 +129,9 @@ def test_workflow_keeps_minimal_permissions_gating_and_reviewed_client():
         assert required in text
     assert "write" not in text
     assert not any(s in text.lower() for s in ("databricks", "postgres", "printenv", "pip install"))
+
+
+def test_default_opener_keeps_environment_proxies_like_the_probe_but_blocks_redirects():
+    text = NOTEBOOK.read_text(encoding="utf-8")
+    assert "ProxyHandler({})" not in text
+    assert "build_opener(_NoRedirect())" in text
