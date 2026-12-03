@@ -52,7 +52,7 @@ def build_request(token, source_run_id):
 def dispatch(token, source_run_id, opener=None):
     """Exactly one POST. 204 is the only success. No retry: a failed dispatch must stay visible."""
     request = build_request(token, source_run_id)
-    # Default handlers (incl. environment proxies) as in the egress probe; only redirects are blocked.
+    # Default handlers (environment proxies included) as in the egress probe; no redirects.
     opener = opener or urllib.request.build_opener(_NoRedirect())
     try:
         with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
