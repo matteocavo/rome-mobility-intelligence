@@ -22,7 +22,9 @@ def test_runtime_pins_match_reviewed_pins_without_ml_upgrades():
 
     runtime, dev = pins("requirements-runtime.txt"), pins("requirements-dev.txt")
     assert all(dev[name] == pin for name, pin in runtime.items())
-    assert not {"pytest", "ruff", "httpx"} & set(runtime)
+    # httpx is a runtime dependency since the GTFS-RT client uses it at serving time.
+    assert not {"pytest", "ruff"} & set(runtime)
+    assert {"httpx", "httpcore"} <= set(runtime)
     assert {
         "numpy",
         "pandas",
