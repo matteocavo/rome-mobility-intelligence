@@ -3,7 +3,10 @@ name: Publish Gold historical snapshot
 # offline, publishes it atomically to the data branch `gold-snapshot` and explicitly triggers the
 # Pages deployment only when deploy_needed: a new snapshot was published, or a duplicate found that
 # Pages does not serve the branch checksum (recovery of a missed deployment).
-# Disabled until the repository variable RMI_GOLD_SNAPSHOT_ENABLED is 'true' (licence gate).
+# Disabled until the repository variable RMI_GOLD_SNAPSHOT_ENABLED is 'true' (GitHub-side gate),
+# and runs only in the authorized repository (a fork or copy never publishes nor dispatches).
+# Python dependencies: the minimal pinned set of requirements-gold-snapshot.txt (complete with
+# transitive dependencies, wheels only, verified by pip check), not the application runtime.
 on:
   workflow_dispatch:
     inputs:
@@ -25,12 +28,12 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main' && vars.RMI_GOLD_SNAPSHOT_ENABLED == 'true'
+    if: github.ref == 'refs/heads/main' && github.repository == 'matteocavo/rome-mobility-intelligence' && vars.RMI_GOLD_SNAPSHOT_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
-      actions: write
+      contents: write  # push the gold-snapshot data branch (publisher, atomic ref update)
+      actions: write   # dispatch pages.yml in this repository only (gh workflow run)
     env:
       GOLD_PAYLOAD: ${{ inputs.payload }}
       GOLD_PAYLOAD_SHA256: ${{ inputs.payload_sha256 }}
@@ -44,9 +47,10 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - run: python -m pip install --no-deps -r requirements-runtime.txt
+      - run: python -m pip install --no-cache-dir --no-deps --only-binary=:all: -r requirements-gold-snapshot.txt
+      - run: python -m pip check
       - id: publish
         run: python -m scripts.publish_gold_snapshot
       - name: Trigger Pages deployment (new snapshot, or Pages not serving the current one)
         if: steps.publish.outputs.deploy == 'true'
-        run: gh workflow run pages.yml --ref main
+        run: gh workflow run pages.yml --ref main --repo matteocavo/rome-mobility-intelligence

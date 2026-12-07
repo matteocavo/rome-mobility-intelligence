@@ -374,7 +374,7 @@ def test_closed_producer_gate_reads_nothing_and_sends_nothing():
 
 @pytest.mark.parametrize(
     ("value", "sent"),
-    [("true", True), (" TRUE ", True), ("false", False), ("", False), ("yes", False), ("1", False)],
+    [("true", True), (" TRUE ", False), ("", False), ("yes", False), ("1", False)],
 )
 def test_entrypoint_gate_is_closed_unless_exactly_true(value, sent, monkeypatch):
     opener = Opener()

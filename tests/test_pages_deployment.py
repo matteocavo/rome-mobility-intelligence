@@ -29,7 +29,10 @@ def test_pages_build_and_deploy_permissions_are_separate_and_minimal():
         WORKFLOW,
     )
     runs = re.findall(r"(?m)^      - run: (.+)$", WORKFLOW)
-    gold_install = "python -m pip install --no-deps -r requirements-runtime.txt"
+    gold_install = (
+        "python -m pip install --no-cache-dir --no-deps --only-binary=:all: "
+        "-r requirements-gold-snapshot.txt && python -m pip check"
+    )
     assert runs == [
         gold_install,
         "npm ci",

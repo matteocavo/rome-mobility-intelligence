@@ -489,14 +489,32 @@ def _pages_in_sync(probe, digest):
     return line is not None and line.group(1) == digest
 
 
+# The only URL the deploy probe may read: this repository's GitHub Pages checksum file.
+PAGES_CHECKSUM_URL = (
+    "https://matteocavo.github.io/rome-mobility-intelligence/data/gold/observed.json.sha256"
+)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is never followed: the probe must read the Pages file it names, or nothing."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def probe_pages(url):
-    """Bounded GET of the public checksum file. Any problem => None (treated as out of sync)."""
-    if not url.startswith("https://"):
+    """Bounded GET of the public checksum file. Any problem => None (treated as out of sync).
+
+    Only the exact Pages checksum URL of this repository is probed and redirects are refused
+    (3xx => error => "not in sync" => deploy), so the probe cannot be steered to another host.
+    """
+    if url != PAGES_CHECKSUM_URL:
         return None
 
     def probe():
         request = urllib.request.Request(url, headers={"User-Agent": "rmi-gold-snapshot"})
-        with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310 (https only)
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(request, timeout=10) as response:  # https Pages URL only, no redirect
             return response.read(512).decode("utf-8", "ignore")
 
     return probe

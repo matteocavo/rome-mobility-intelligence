@@ -2,12 +2,24 @@
 
 Status (2026-12-07): **F1, F2 and the F3 preparation are merged to `main` (PR #78, merge commit
 `67f8c175`) but inactive**: both gates closed, task 15 not applied, no `gold-snapshot` branch, no
-real data published, UI on the live source. Pre-activation hardening is tracked in milestone M1.** F2 was measured with two read-only dry-runs on Databricks
-(no write, no publication). Architecture review: GO (ChatGPT); activation: NO-GO until the review
-corrections below are verified, the independent code review (Codex, from 10 Dec) is done and the
-licence/reuse gate is cleared (Roma Servizi per la Mobilità reply, Databricks Free Edition terms).
-Publication is gated twice: the producer parameter `publication_enabled` (default `false`, checked
-before anything is read) and the repository variable `RMI_GOLD_SNAPSHOT_ENABLED` (default unset).
+real data published, UI on the live source.** Pre-activation hardening (M1: correctness,
+frontend resilience, credential and workflow preparation) is in progress; activation (M2) stays
+blocked until M1 is merged, the licence/reuse gate is cleared (Roma Servizi per la Mobilità
+reply, Databricks Free Edition terms) and each activation step is separately authorised (see
+`docs/GOLD_SNAPSHOT_ACTIVATION.md`). F2 was measured with two read-only dry-runs on Databricks
+(no write, no publication).
+Three distinct gates apply, each checked where it lives:
+- **Producer gate** (Databricks, notebook 15): job parameter `publication_enabled`, default
+  `false`. Only the exact string `true` opens it (`TRUE`, `True`, ` true`, empty, `1`, `yes` keep it
+  closed). It is checked before anything is read: closed means no Gold read, no secret lookup, no
+  dispatch.
+- **Gold quality gate** (Databricks, notebook 15, and again in the GitHub publisher): manifest
+  `quality_status=PASSED`, `dashboard_ready=YES`, `ops_status=PINNED_INPUT_ALIGNED`, one
+  `refresh_id`, pinned Delta versions. A miss aborts before any data row is read; no secret lookup.
+- **GitHub gate** (GitHub, workflows): repository variable `RMI_GOLD_SNAPSHOT_ENABLED` (default
+  unset). It is evaluated by `gold-snapshot.yml` and `pages.yml` on GitHub, not by the notebook:
+  with the GitHub gate closed a dispatch that is sent is accepted (HTTP 204) but the publish job
+  is skipped, so the order of opening (GitHub first, producer last) is an operating rule.
 
 ## Purpose and separation
 
@@ -113,9 +125,30 @@ Decompression is bounded (2,000,000 bytes), base64/sha are strict, trailing gzip
 * **Pre-deploy validation**: `scripts/stage_gold_snapshot.py` re-verifies the branch content.
   Branch missing → nothing shipped; invalid → build fails and the previous deployment stays.
 * **Security**: inputs only via `env:` (never `${{ }}` inside `run`), actions pinned to SHAs,
-  `permissions: {}` by default, job-level `contents: write` + `actions: write` only, no secrets
-  referenced by the workflow. The Databricks-side dispatch PAT (task 14's) needs only
-  *Actions: read/write* on this repository; no payload or token is ever printed.
+  `permissions: {}` by default, job-level `contents: write` (data branch) + `actions: write`
+  (dispatch of `pages.yml` in this repository, named explicitly) only, no secrets referenced by
+  the workflow. Both workflows run only when `github.repository` is the authorized repository
+  (a fork or copy never publishes, dispatches or deploys).
+* **Dedicated dispatch credential (M1-5)**: notebook 15 reads only the secret
+  `rmi_github` / `gold_snapshot_dispatch_token`, never task 14's `persist_dispatch_token`
+  (refused explicitly) and never another task's secret as a fallback. It is a fine-grained token
+  limited to this repository with *Actions: read and write* (plus the implicit *Metadata: read*).
+  The secret is read only after the producer gate is open and the dry-run checks are `OK`, right
+  before the single dispatch; missing, empty or malformed (not one opaque word) fails closed with
+  `credential_unavailable` / `credential_invalid` and no dispatch. The destination URL is a
+  constant (`api.github.com`, this repository, `gold-snapshot.yml`) re-checked before the
+  request, redirects are refused, and no token, secret name or exception message is printed.
+  Creating the secret is an M2 step; Persist (task 14) is unchanged.
+* **Dependencies (M1-5)**: the publisher, rollback and staging install only
+  `requirements-gold-snapshot.txt` (14 pinned packages, the reviewed pins of
+  `requirements-runtime.txt`, complete with transitive dependencies) with
+  `--no-deps --only-binary=:all:` followed by `pip check`; scikit-learn, scipy, pyarrow and the
+  Databricks connector are no longer installed in these jobs.
+* **Pages probe**: the publisher's checksum probe reads only the exact URL
+  `https://matteocavo.github.io/rome-mobility-intelligence/data/gold/observed.json.sha256`
+  (any other account, repository, path, scheme or query is not probed and counts as "not in
+  sync") and refuses redirects (also "not in sync"), so it can only cause an extra deployment,
+  never a skipped one.
 
 ## Recovery and activation safety
 
@@ -363,7 +396,7 @@ GitHub the publication state is the `gold-snapshot` workflow conclusion and its 
 ## F3 preparation (local, offline) and review corrections
 
 `publish` mode of notebook 15: the producer-side licence gate `publication_enabled` (default
-`false`) is evaluated first and returns `PUBLICATION_DISABLED` without reading Gold, reading the
+`false`; opened only by the exact string `true`) is evaluated first and returns `PUBLICATION_DISABLED` without reading Gold, reading the
 token or sending anything; when open, the same checks as the dry-run run and then exactly one
 `workflow_dispatch` of `gold-snapshot.yml` is sent only for `status == OK`, with no retry.
 `published` is never set by the notebook: publication is the workflow's outcome. Any other non-OK

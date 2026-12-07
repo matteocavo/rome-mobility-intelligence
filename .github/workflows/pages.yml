@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.repository == 'matteocavo/rome-mobility-intelligence'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -28,7 +28,7 @@ jobs:
         if: vars.RMI_GOLD_SNAPSHOT_ENABLED == 'true'
         with:
           python-version: '3.12'
-      - run: python -m pip install --no-deps -r requirements-runtime.txt
+      - run: python -m pip install --no-cache-dir --no-deps --only-binary=:all: -r requirements-gold-snapshot.txt && python -m pip check
         if: vars.RMI_GOLD_SNAPSHOT_ENABLED == 'true'
         working-directory: .
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -59,7 +59,7 @@ jobs:
         with:
           path: frontend/dist
   deploy:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.repository == 'matteocavo/rome-mobility-intelligence'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
