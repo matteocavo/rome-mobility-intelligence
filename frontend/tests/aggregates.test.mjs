@@ -281,3 +281,10 @@ test('Gold temporal view preserves missing heatmap cells and scrolls tables with
     } finally {dom.window.close();}
   }
 });
+
+test('Historical analytics description names the live source when no snapshot is configured',async()=>{
+  const {HistoricalAnalytics}=await load('components/HistoricalAnalytics.js');
+  for(const [language,live,snap] of [['it',/endpoint live/,/snapshot statico/],['en',/live endpoint/,/static snapshot/]]) {
+    const html=el(HistoricalAnalytics,{language});assert.match(html,live);assert.doesNotMatch(html,snap);
+  }
+});

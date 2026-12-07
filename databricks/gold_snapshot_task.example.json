@@ -1,0 +1,13 @@
+{
+  "_note": "NOT APPLIED. Example fragment for the downstream refresh job (F3, needs separate authorisation). <WORKSPACE_HOME> is the workspace notebooks prefix. Leaf task: nothing depends on it. publication_enabled is the producer-side licence gate and MUST stay \"false\" until the licence is cleared and the GitHub gate is open (see docs/GOLD_SNAPSHOT_ACTIVATION.md).",
+  "task_key": "gold_snapshot_15",
+  "depends_on": [{"task_key": "operational_gold_13"}],
+  "run_if": "ALL_SUCCESS",
+  "timeout_seconds": 300,
+  "max_retries": 0,
+  "notebook_task": {
+    "notebook_path": "<WORKSPACE_HOME>/notebooks/15_gold_snapshot",
+    "source": "WORKSPACE",
+    "base_parameters": {"mode": "publish", "source_run_id": "{{job.run_id}}", "publication_enabled": "false"}
+  }
+}
