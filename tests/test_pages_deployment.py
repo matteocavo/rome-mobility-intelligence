@@ -27,7 +27,17 @@ def test_pages_build_and_deploy_permissions_are_separate_and_minimal():
         WORKFLOW,
     )
     runs = re.findall(r"(?m)^      - run: (.+)$", WORKFLOW)
-    assert runs == ["npm ci", "npm run lint", "npm run typecheck", "npm test", "npm run build"]
+    gold_install = "python -m pip install --no-deps -r requirements-runtime.txt"
+    assert runs == [
+        gold_install,
+        "npm ci",
+        "npm run lint",
+        "npm run typecheck",
+        "npm test",
+        "npm run build",
+    ]
+    # the Gold install and staging steps exist only behind the licence-gate variable
+    assert WORKFLOW.count("vars.RMI_GOLD_SNAPSHOT_ENABLED == 'true'") == 3
     assert re.search(
         r"(?ms)^      - uses: actions/upload-pages-artifact@[a-f0-9]{40}[^\n]*\n"
         r"        with:\n          path: frontend/dist$",
