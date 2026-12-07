@@ -141,9 +141,14 @@ def encoded(payload):
 def built(payload=None):
     payload = payload or make_payload()
     inputs = gs.encode_payload(payload, payload["producer"]["job_run_id"])
+    # gzip bytes (hence their digest) vary with the zlib build: pin a platform-independent
+    # digest of the canonical JSON so the cross-language fixture is reproducible everywhere
+    stable_digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     snapshot = gs.build_snapshot(
         gs.decode_payload(inputs["payload"], inputs["payload_sha256"]),
-        inputs["payload_sha256"],
+        stable_digest,
         now=FIXED_NOW,
     )
     return snapshot, *gs.serialize(snapshot)
