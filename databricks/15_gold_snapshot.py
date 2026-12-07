@@ -6,9 +6,10 @@
 # MAGIC payload in memory, measures it and prints a data-free report.
 # MAGIC Mode `dry_run` (DEFAULT): measure only. Mode `publish` (explicit, F3): same checks, then ONE
 # MAGIC `workflow_dispatch` of `gold-snapshot.yml`, only when `status == OK` AND the producer-side
-# MAGIC licence gate `publication_enabled=true` (default false: nothing is read or sent); no retry.
-# MAGIC Any non-OK result fails THIS leaf task visibly (the Gold tables, Persist and scoring never
-# MAGIC depend on it). The token is read only right before the dispatch and is never printed.
+# MAGIC gate `publication_enabled` is exactly "true" (default false: nothing is read or sent).
+# MAGIC No retry. Any non-OK result fails THIS leaf task visibly (the Gold tables, Persist and
+# MAGIC scoring never depend on it). The token is read only right before the dispatch and is never
+# MAGIC printed.
 
 # COMMAND ----------
 
@@ -87,7 +88,16 @@ class Timer:
 def plain(value):
     """Spark values -> JSON-safe values with no information loss."""
     if isinstance(value, Decimal):
-        return int(value) if value == value.to_integral_value() else float(value)
+        if value.is_nan():
+            return None  # same policy as float NaN: kept as null, never turned into a number
+        if value.is_infinite():
+            raise SnapshotAbort("NON_FINITE_VALUE")
+        if value == value.to_integral_value():
+            return int(value)
+        converted = float(value)
+        if converted in (float("inf"), float("-inf")):
+            raise SnapshotAbort("NON_FINITE_VALUE")  # finite Decimal beyond float range
+        return converted
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, float):
@@ -286,7 +296,13 @@ WORKFLOW_FILE = "gold-snapshot.yml"
 REF = "main"
 API_HOST = "api.github.com"
 SECRET_SCOPE = "rmi_github"
-SECRET_KEY = "persist_dispatch_token"  # same Actions-scoped token as task 14, no new secret
+# Dedicated credential (M1-5 / R-02): a fine-grained token limited to REPO with "Actions: write"
+# (workflow_dispatch) and the implicit "Metadata: read". Never the Persist token of task 14,
+# never a fallback to another task's secret. Creating, reading or rotating it is an M2 step.
+SECRET_KEY = "gold_snapshot_dispatch_token"
+FORBIDDEN_SECRET_KEYS = frozenset({"persist_dispatch_token"})
+DISPATCH_URL = f"https://{API_HOST}/repos/{REPO}/actions/workflows/{WORKFLOW_FILE}/dispatches"
+TOKEN_FORMAT = re.compile(r"[A-Za-z0-9_]{20,255}")  # one opaque word: no header injection
 TIMEOUT_SECONDS = 20
 MODES = ("dry_run", "publish")
 
@@ -300,15 +316,35 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def read_dispatch_token(secrets, scope=SECRET_SCOPE, key=SECRET_KEY):
+    """Reads ONLY the dedicated Gold Snapshot secret; any problem is a fixed, data-free error.
+
+    No fallback: a missing, empty or malformed secret fails closed (`credential_unavailable` /
+    `credential_invalid`); the Persist key is refused even if passed explicitly."""
+    if scope != SECRET_SCOPE or key != SECRET_KEY or key in FORBIDDEN_SECRET_KEYS:
+        raise DispatchError("credential_not_allowed")
+    try:
+        token = secrets.get(scope, key)
+    except Exception:  # message may name the scope/key or carry a value: never propagated
+        raise DispatchError("credential_unavailable") from None
+    if not isinstance(token, str) or not token.strip():
+        raise DispatchError("credential_unavailable")
+    if not TOKEN_FORMAT.fullmatch(token.strip()):
+        raise DispatchError("credential_invalid")
+    return token.strip()
+
+
 def build_dispatch_request(token, inputs):
     if not isinstance(token, str) or not token.strip():
         raise DispatchError("missing_token")
+    if not TOKEN_FORMAT.fullmatch(token.strip()):
+        raise DispatchError("credential_invalid")
     if set(inputs) != set(DISPATCH_INPUT_NAMES) or not re.fullmatch(
             r"[0-9]{1,20}", inputs["source_run_id"]):
         raise DispatchError("invalid_inputs")
     if sum(len(k) + len(v) for k, v in inputs.items()) > DISPATCH_CHAR_BUDGET:
         raise DispatchError("over_budget")
-    url = f"https://{API_HOST}/repos/{REPO}/actions/workflows/{WORKFLOW_FILE}/dispatches"
+    url = DISPATCH_URL  # fixed destination: the authorized repository and workflow only
     body = json.dumps({"ref": REF, "inputs": inputs}).encode()
     return urllib.request.Request(
         url, data=body, method="POST",
@@ -321,6 +357,8 @@ def build_dispatch_request(token, inputs):
 def dispatch(token, inputs, opener=None):
     """Exactly one POST. 204 is the only success. No retry: a failure must stay visible."""
     request = build_dispatch_request(token, inputs)
+    if request.full_url != DISPATCH_URL or request.get_method() != "POST":
+        raise DispatchError("destination_not_allowed")
     opener = opener or urllib.request.build_opener(_NoRedirect())
     try:
         with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
@@ -382,8 +420,9 @@ if _dbutils is not None and _spark is not None:
     if _mode == "dry_run":
         _report = dry_run(_spark, _run_id)
     else:
-        _enabled = _dbutils.widgets.get("publication_enabled").strip().lower() == "true"
-        _report = publish(_spark, _run_id, lambda: _dbutils.secrets.get(SECRET_SCOPE, SECRET_KEY),
+        # Producer gate: only the exact string "true" opens it (no case folding, no trimming).
+        _enabled = _dbutils.widgets.get("publication_enabled") == "true"
+        _report = publish(_spark, _run_id, lambda: read_dispatch_token(_dbutils.secrets),
                           enabled=_enabled)
     print(json.dumps(_report, sort_keys=True))
     if _mode == "publish" and _report["status"] not in ("OK", "PUBLICATION_DISABLED"):

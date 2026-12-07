@@ -294,15 +294,53 @@ def serialize(snapshot: GoldSnapshot) -> tuple[bytes, str]:
     return data, digest
 
 
-def compare_order(new: GoldSnapshot, current: GoldSnapshot | None) -> str:
-    """NEWER | SAME | OLDER. Anything not strictly forward-consistent is never published."""
+def _source_version(release):
+    """(source_table, source_version) when known; legacy floors without it yield None."""
+    table = getattr(release, "source_table", None)
+    version = getattr(release, "source_version", None)
+    if (
+        table is None
+        or version is None
+        or isinstance(version, bool)
+        or not isinstance(version, int)
+    ):
+        return None
+    return table, version
+
+
+def ordering_pairs(new, reference) -> list[tuple]:
+    """Comparable (new, reference) values. source_version is compared only within the same
+    source table (same Delta sequence) and only when both sides record it: never invented."""
+    pairs = [
+        (new.refreshed_at, reference.refreshed_at),
+        (new.source_watermark, reference.source_watermark),
+    ]
+    a, b = _source_version(new), _source_version(reference)
+    if a is not None and b is not None and a[0] == b[0]:
+        pairs.append((a[1], b[1]))
+    return pairs
+
+
+def is_strictly_ahead(new, reference) -> bool:
+    """No regression on any comparable field AND strict advance on at least one."""
+    pairs = ordering_pairs(new, reference)
+    return all(n >= r for n, r in pairs) and any(n > r for n, r in pairs)
+
+
+def compare_order(new: GoldSnapshot, current) -> str:
+    """NEWER | SAME | NOT_NEWER. Only a strictly forward-consistent release is NEWER.
+
+    Two different releases with identical ordering values are NOT_NEWER (never both NEWER),
+    and a regression on any comparable field is NOT_NEWER even if another field advances.
+    """
     if current is None:
         return "NEWER"
     if new.refresh_id == current.refresh_id:
         return "SAME"
-    if (
-        new.refreshed_at >= current.refreshed_at
-        and new.source_watermark >= current.source_watermark
-    ):
-        return "NEWER"
-    return "OLDER"
+    return "NEWER" if is_strictly_ahead(new, current) else "NOT_NEWER"
+
+
+def future_timestamps(release, now: datetime) -> bool:
+    """True when the release claims a refresh or a feed watermark after the reference clock."""
+    reference = now.astimezone(timezone.utc)
+    return release.refreshed_at > reference or release.source_watermark > reference

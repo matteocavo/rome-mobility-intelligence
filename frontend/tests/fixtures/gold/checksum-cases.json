@@ -1,0 +1,21 @@
+{
+  "_note": "Shared by tests/test_gold_snapshot_hardening.py and frontend/tests/gold-snapshot.test.mjs. {H} is replaced by the SHA-256 of observed.json; {U} by the same digest in uppercase.",
+  "cases": [
+    {"name": "canonical with final LF", "text": "{H}  observed.json\n", "valid": true},
+    {"name": "canonical without final LF", "text": "{H}  observed.json", "valid": true},
+    {"name": "bare hash", "text": "{H}", "valid": false},
+    {"name": "bare hash with LF", "text": "{H}\n", "valid": false},
+    {"name": "single space", "text": "{H} observed.json\n", "valid": false},
+    {"name": "binary marker", "text": "{H} *observed.json\n", "valid": false},
+    {"name": "tab separator", "text": "{H}\tobserved.json\n", "valid": false},
+    {"name": "wrong file name", "text": "{H}  observed.json.bak\n", "valid": false},
+    {"name": "relative path", "text": "{H}  ./observed.json\n", "valid": false},
+    {"name": "CRLF", "text": "{H}  observed.json\r\n", "valid": false},
+    {"name": "extra token", "text": "{H}  observed.json extra\n", "valid": false},
+    {"name": "second line", "text": "{H}  observed.json\n{H}  observed.json\n", "valid": false},
+    {"name": "double LF", "text": "{H}  observed.json\n\n", "valid": false},
+    {"name": "leading space", "text": " {H}  observed.json\n", "valid": false},
+    {"name": "uppercase hex", "text": "{U}  observed.json\n", "valid": false},
+    {"name": "empty", "text": "", "valid": false}
+  ]
+}

@@ -1,24 +1,57 @@
-# Gold snapshot — F3 activation and rollback plan (PREPARED, NOT EXECUTED)
+# Gold snapshot — activation (M2) and rollback runbook (PREPARED, NOT EXECUTED)
 
-Every step below needs its own explicit authorisation. Order matters; stop at the first error, no
-automatic rollback. Nothing here is applied by this branch.
+Current state: F1/F2 and the F3 preparation are merged to `main` (PR #78) and **inactive**; the
+M1 pre-activation hardening is in progress; **M2 activation is blocked** until every precondition
+below holds. Every step needs its own explicit authorisation. Order matters; stop at the first
+error, no automatic rollback. Nothing here has been applied, and no step of this runbook is
+reported as done until it has actually been executed and verified.
+
+Three distinct gates control publication:
+- **GitHub gate** (operator-controlled, on GitHub): repository variable
+  `RMI_GOLD_SNAPSHOT_ENABLED` (unset = closed). It gates `gold-snapshot.yml` and the snapshot
+  staging in `pages.yml`. The notebook does **not** read it: opening it first is an operating rule.
+- **Producer gate** (operator-controlled, on Databricks): notebook-15 job parameter
+  `publication_enabled` (default `false`; only the exact string `true` opens it). While it is
+  closed nothing is read from Gold, no secret is read and nothing leaves Databricks.
+- **Gold quality gate** (automatic, every cycle): manifest checks (`quality_status=PASSED`,
+  `dashboard_ready=YES`, `ops_status=PINNED_INPUT_ALIGNED`, one `refresh_id`, pinned versions) in
+  notebook 15 and again in the publisher. A miss means no secret lookup and no dispatch.
 
 ## Preconditions (all must hold)
-1. Independent code review (Codex, from 10 Dec) done; findings fixed.
-2. **Licence gate**: reuse conditions of the Gold aggregates verified (Roma Servizi per la Mobilità
-   reply, Databricks Free Edition terms). Until then `RMI_GOLD_SNAPSHOT_ENABLED` stays unset.
-3. F1/F2 branch merged to `main` through the normal PR (workflows must exist on `main`, the
-   dispatch targets `ref: main`). Merging alone changes nothing for users: the gate is closed and
-   the UI stays on the live endpoint.
-4. PAT of task 14 (secret scope `rmi_github`, key `persist_dispatch_token`) is a fine-grained token
-   limited to this repository with *Actions: read/write* only, not expired.
+1. Done: F1/F2 merged to `main` through PR #78 (merge commit `67f8c175`); the workflows exist on
+   `main` and the dispatch targets `ref: main`. Merging alone changed nothing for users: the gates
+   are closed and the UI stays on the live endpoint.
+2. The M1 hardening (correctness, frontend resilience, credential and workflow preparation) is
+   merged to `main` and its CI is green.
+3. **Licence gate**: reuse conditions of the Gold aggregates verified (Roma Servizi per la Mobilità
+   reply, Databricks Free Edition terms). Until then both gates stay closed.
+4. **Dedicated credential** (step 1b) exists: secret scope `rmi_github`, key
+   `gold_snapshot_dispatch_token`, distinct from task 14's `persist_dispatch_token`.
 5. No active job run; the next hh:31 cycle is more than 30 minutes away; warehouse untouched.
+
+## Deferred to M2 (not covered by M1)
+- Validation of the real CDN behaviour of GitHub Pages (cache headers, the cache-busting retry,
+  propagation time between `observed.json` and its checksum) on the deployed site.
+- Manual recovery procedure for an unreadable or inconsistent `PUBLICATION.json` (the publisher
+  and the rollback script fail closed and leave the branch untouched; the repair itself is not
+  defined yet).
 
 ## Step 1 — back up the job (read-only)
 ```
 databricks jobs get 1084265487272426 --profile RMI_Owner -o json > job_before_task15.json
 ```
-Keep it with a SHA-256 and a timestamp in the evidence folder. This file is the rollback artefact.
+Keep it with a SHA-256 and a timestamp in the evidence folder. This file is **only** the
+infrastructure rollback artefact (removing task 15 entirely); it is never the base of a later
+parameter change, because it does not contain task 15.
+
+## Step 1b — create the dedicated dispatch credential (separate authorisation)
+Create a fine-grained personal access token restricted to **this repository only** with
+repository permission *Actions: read and write* (needed by `workflow_dispatch`) and nothing else
+(the implicit *Metadata: read* only); short expiry, recorded in the evidence folder (expiry date
+only, never the value). Store it as secret scope `rmi_github`, key
+`gold_snapshot_dispatch_token`. Do **not** reuse or copy task 14's `persist_dispatch_token`:
+notebook 15 refuses that key and has no fallback. Never print, echo or log the value; verify only
+that the key is listed (`databricks secrets list-secrets rmi_github`), without reading it.
 
 ## Step 2 — import the notebook (new object, no overwrite)
 Import `databricks/15_gold_snapshot.py` as `<WORKSPACE_HOME>/notebooks/15_gold_snapshot`
@@ -34,14 +67,19 @@ and **`publication_enabled=false`**. With the producer gate closed the notebook 
 `PUBLICATION_DISABLED` *before reading anything*: no Gold data is extracted, no token is read and
 nothing leaves Databricks, so this step is safe to observe for a full cycle.
 Verify afterwards with `jobs get` that every pre-existing task, schedule (3 h), queue and
-parameters are byte-identical to the backup except the added task.
+parameters are byte-identical to the backup except the added task. Save that verified
+configuration as `job_with_task15_verified.json` (SHA-256 and timestamp in the evidence folder):
+it is the base of every later producer-gate change.
 
 ## Step 4 — open the gates, in this order (separate authorisation each)
-1. **GitHub gate** — set the repository variable `RMI_GOLD_SNAPSHOT_ENABLED=true` only after
-   step 3 is verified and the licence gate is cleared. With the producer still closed nothing
-   arrives, so this is harmless on its own.
-2. **Producer gate, last** — change the job parameter to `publication_enabled=true`
-   (`jobs reset` from the step-1 backup plus that one change). Only from this moment can Gold
+1. **GitHub gate first** — set the repository variable `RMI_GOLD_SNAPSHOT_ENABLED=true` only after
+   step 3 is verified, the credential of step 1b exists and the licence gate is cleared. With the
+   producer still closed nothing arrives, so this is harmless on its own.
+2. **Producer gate, last** — change the job parameter to `publication_enabled=true` (exactly
+   `true`, lowercase, no spaces). Start from the configuration verified after step 3: run
+   `jobs get` again, check that it is identical to `job_with_task15_verified.json`, change only
+   that one parameter and apply with `jobs reset`. If the current job differs, stop. Never reset
+   from the step-1 backup: it has no task 15. Only from this moment can Gold
    aggregates leave Databricks. Never open the producer gate before the GitHub gate and the
    licence clearance.
 
@@ -74,18 +112,19 @@ UI, payload chars (expected ~32k of 60k), workflow durations.
 | Failure | Observable as | Not affected |
 | --- | --- | --- |
 | Producer gate closed | status `PUBLICATION_DISABLED`, task SUCCESS | everything |
-| Gate/manifest/row-cap/over-budget | task 15 FAILED with `error_code` in the log, run output has the report | Gold tables, task 13, Persist (task 14), scoring, 7200 s gate |
+| Gate/manifest/row-cap/over-budget | task 15 FAILED (`SnapshotAbort` with `error_code`), report printed to stdout (no notebook exit value) | Gold tables, task 13, Persist (task 14), scoring, 7200 s gate |
 | Dispatch refused (403/422/network) | task 15 FAILED `DISPATCH_FAILED`, `github_http_*` category | same; last snapshot stays served |
 | Workflow fails / out of order / conflict | red GitHub run + step summary (`status`, `error_code`) | Databricks pipeline; last snapshot stays served |
 | Pages dispatch lost | workflow red; re-run or next cycle re-dispatches via the checksum probe | published branch intact |
 | Pages build cannot read the branch (network/access/GitHub), branch incomplete, snapshot invalid | build fails with a classified error | previous deployment (and its snapshot) stays online |
 
-## Rollback and containment — four distinct actions
+## Rollback and containment — five distinct actions
 Gate states used below: **producer** = notebook parameter `publication_enabled`; **GitHub** =
 repository variable `RMI_GOLD_SNAPSHOT_ENABLED`.
 
 1. **Ordinary suspension of new publications** (fast, reversible): set the producer to
-   `publication_enabled=false` (job reset from the step-1 backup, one change) and **leave the GitHub
+   `publication_enabled=false` (`jobs reset` from the current verified configuration with task 15,
+   that one change only; never from the step-1 backup) and **leave the GitHub
    gate open**. Pages keeps staging and serving the last valid snapshot at every later deployment.
 2. **Keep the last valid snapshot** (default on every failure): a failed, rejected or conflicting
    publication never moves the branch; the site keeps serving the last deployed snapshot. Nothing
@@ -96,7 +135,9 @@ repository variable `RMI_GOLD_SNAPSHOT_ENABLED`.
    - Before rolling back, verify that no publisher task (`gold_snapshot_15`) and no `gold-snapshot`
      / `pages` workflow run is active or queued; a concurrent publication would race the rollback
      commit (`PUBLISH_CONFLICT`).
-   - Then run `python -m scripts.rollback_gold_snapshot` from a clone with git credentials. It
+   - Then run `python -m scripts.rollback_gold_snapshot` from a clone with git credentials, in a
+     virtual environment with only `requirements-gold-snapshot.txt` installed
+     (`pip install --no-deps --only-binary=:all: -r requirements-gold-snapshot.txt`). It
      verifies `previous/` (checksum + closed schema), promotes it to the branch root with a
      fast-forward commit (recorded in `PUBLICATION.json` as `restored`), and then run
      `gh workflow run pages.yml --ref main`. Every publication keeps the prior valid snapshot under
@@ -108,6 +149,12 @@ repository variable `RMI_GOLD_SNAPSHOT_ENABLED`.
    `gh workflow run pages.yml --ref main`. With the GitHub gate off the Pages build stages nothing
    and builds with `VITE_GOLD_SOURCE=live`, so the redeployed site no longer contains `data/gold/*`
    and the UI returns to the live endpoint. Optionally delete the `gold-snapshot` branch.
+
+5. **Credential revocation** (independent of the gates): revoke the fine-grained token on GitHub
+   and delete the secret `rmi_github` / `gold_snapshot_dispatch_token`. Task 15 then fails closed
+   with `credential_unavailable` (or `github_http_401`) and dispatches nothing; Persist (task 14)
+   keeps its own token and is not affected. Use it on any suspicion of exposure; close the
+   producer gate too, so the failure is not repeated every cycle.
 
 Closing the GitHub gate does **not** preserve the snapshot: the next Pages deployment of any kind
 (push to main, manual run) is built without it. To keep serving the last valid snapshot, keep the

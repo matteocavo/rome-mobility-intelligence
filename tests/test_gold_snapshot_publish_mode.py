@@ -19,6 +19,7 @@ from scripts import publish_gold_snapshot as publisher
 from scripts import stage_gold_snapshot as stager
 from tests.test_gold_snapshot import (  # noqa: F401 (repo is a pytest fixture)
     FIXED_NOW,
+    PUBLISH_NOW,
     REFRESH,
     WATERMARK,
     head,
@@ -277,10 +278,10 @@ def test_local_end_to_end_notebook_to_browser_reader(repo, tmp_path):  # noqa: F
         "GOLD_PAYLOAD_SHA256": inputs["payload_sha256"],
         "GOLD_SOURCE_RUN_ID": inputs["source_run_id"],
     }
-    first = publisher.publish(env, repo=str(work), now=FIXED_NOW)
+    first = publisher.publish(env, repo=str(work), now=PUBLISH_NOW)
     assert first["status"] == "published" and first["deploy_needed"] is True
     # duplicate dispatch with Pages not yet serving it => recovery path asks for a deploy
-    again = publisher.publish(env, repo=str(work), now=FIXED_NOW, pages_probe=lambda: None)
+    again = publisher.publish(env, repo=str(work), now=PUBLISH_NOW, pages_probe=lambda: None)
     assert again["status"] == "unchanged" and again["deploy_needed"] is True
     run("fetch", "-q", "origin", "gold-snapshot:refs/remotes/origin/gold-snapshot", cwd=work)
     out = tmp_path / "site" / "data" / "gold"
@@ -292,7 +293,7 @@ def test_local_end_to_end_notebook_to_browser_reader(repo, tmp_path):  # noqa: F
     assert snapshot.refresh_id == REFRESH and head(remote)
     # same duplicate once Pages serves the staged checksum => nothing to deploy
     served = (out / "observed.json.sha256").read_text()
-    synced = publisher.publish(env, repo=str(work), now=FIXED_NOW, pages_probe=lambda: served)
+    synced = publisher.publish(env, repo=str(work), now=PUBLISH_NOW, pages_probe=lambda: served)
     assert synced["deploy_needed"] is False
     # and the real browser reader (node) verifies the very same bytes
     node = shutil.which("node")
