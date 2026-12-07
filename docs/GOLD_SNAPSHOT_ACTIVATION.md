@@ -112,7 +112,7 @@ UI, payload chars (expected ~32k of 60k), workflow durations.
 | Failure | Observable as | Not affected |
 | --- | --- | --- |
 | Producer gate closed | status `PUBLICATION_DISABLED`, task SUCCESS | everything |
-| Gate/manifest/row-cap/over-budget | task 15 FAILED with `error_code` in the log, run output has the report | Gold tables, task 13, Persist (task 14), scoring, 7200 s gate |
+| Gate/manifest/row-cap/over-budget | task 15 FAILED (`SnapshotAbort` with `error_code`), report printed to stdout (no notebook exit value) | Gold tables, task 13, Persist (task 14), scoring, 7200 s gate |
 | Dispatch refused (403/422/network) | task 15 FAILED `DISPATCH_FAILED`, `github_http_*` category | same; last snapshot stays served |
 | Workflow fails / out of order / conflict | red GitHub run + step summary (`status`, `error_code`) | Databricks pipeline; last snapshot stays served |
 | Pages dispatch lost | workflow red; re-run or next cycle re-dispatches via the checksum probe | published branch intact |

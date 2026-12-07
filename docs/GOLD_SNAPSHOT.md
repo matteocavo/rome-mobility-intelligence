@@ -2,7 +2,7 @@
 
 Status (2026-12-07): **F1, F2 and the F3 preparation are merged to `main` (PR #78, merge commit
 `67f8c175`) but inactive**: both gates closed, task 15 not applied, no `gold-snapshot` branch, no
-real data published, UI on the live source.** Pre-activation hardening (M1: correctness,
+real data published, UI on the live source. Pre-activation hardening (M1: correctness,
 frontend resilience, credential and workflow preparation) is in progress; activation (M2) stays
 blocked until M1 is merged, the licence/reuse gate is cleared (Roma Servizi per la Mobilità
 reply, Databricks Free Edition terms) and each activation step is separately authorised (see
@@ -198,7 +198,9 @@ Producer: `GATE_NOT_PASSED`, `MANIFEST_MISMATCH`, `CONTRACT_INVALID`, `PAYLOAD_I
 `published | unchanged | rejected_out_of_order | failed`; staging: `BRANCH_INCOMPLETE`,
 `NETWORK_ERROR`, `ACCESS_ERROR`, `GITHUB_ERROR`, `REMOTE_ERROR`. Notebook statuses: `OK`,
 `OVER_BUDGET`, `ABORTED`, `DISPATCH_FAILED`, `PUBLICATION_DISABLED`.
-Browser: `GOLD_SNAPSHOT_MISSING`, `GOLD_SNAPSHOT_INVALID`, `GOLD_SNAPSHOT_NETWORK`; the freshness
+Browser: `GOLD_SNAPSHOT_MISSING`, `GOLD_SNAPSHOT_HTTP`, `GOLD_SNAPSHOT_NETWORK`,
+`GOLD_SNAPSHOT_TIMEOUT`, `GOLD_SNAPSHOT_TOO_LARGE`, `GOLD_SNAPSHOT_CHECKSUM`,
+`GOLD_SNAPSHOT_INVALID` (plus `GOLD_VIEW_RENDER` in the UI error boundary); the freshness
 status (`AGGIORNATO` ≤6 h, `IN RITARDO` 6–24 h, `OBSOLETO` >24 h, measured on the operational
 watermark of the snapshot) is shown together with all effective dates and never replaces data.
 `FRESCHEZZA NON VERIFICABILE` (`UNVERIFIABLE`) is shown instead when a timestamp is not a valid
@@ -334,9 +336,10 @@ the branch untouched.
 
 ## Rollback and containment
 
-Four distinct actions (suspend new publications / keep the last valid snapshot / roll back to the
-previous snapshot / revoke public distribution) with exact commands are in
-`docs/GOLD_SNAPSHOT_ACTIVATION.md`. Each publication keeps the prior valid snapshot under
+Five distinct actions (suspend new publications / keep the last valid snapshot / roll back to the
+previous snapshot / revoke public distribution / revoke the dedicated dispatch credential) with
+exact commands are in `docs/GOLD_SNAPSHOT_ACTIVATION.md`.
+Each publication keeps the prior valid snapshot under
 `previous/` (also across compaction) and `scripts/rollback_gold_snapshot.py` can promote it after
 re-verification. Ordinary suspension closes only the producer (GitHub gate stays open, Pages keeps
 serving the last valid snapshot); rollback needs producer closed, GitHub gate open and no active or

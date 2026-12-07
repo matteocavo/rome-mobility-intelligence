@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from tests.workflow_utils import run_scripts
+from tests.workflow_utils import run_scripts, unquote
 
 WORKFLOW = Path(".github/workflows/pages.yml").read_text()
 
@@ -28,7 +28,7 @@ def test_pages_build_and_deploy_permissions_are_separate_and_minimal():
         r"https://rome-mobility-intelligence-matteocavo\.onrender\.com\s*$",
         WORKFLOW,
     )
-    runs = re.findall(r"(?m)^      - run: (.+)$", WORKFLOW)
+    runs = [unquote(run) for run in re.findall(r"(?m)^      - run: (.+)$", WORKFLOW)]
     gold_install = (
         "python -m pip install --no-cache-dir --no-deps --only-binary=:all: "
         "-r requirements-gold-snapshot.txt && python -m pip check"

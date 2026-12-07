@@ -2,7 +2,16 @@
 
 import re
 
+import yaml
+
 RUN_KEY = re.compile(r"^(?P<indent>\s*)(?:-\s+)?run:\s*(?P<value>.*)$")
+
+
+def unquote(value: str) -> str:
+    """Inline quoted scalars (`'...'` or `"..."`) as YAML loads them; plain values unchanged."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return yaml.safe_load(value)
+    return value
 
 
 def run_scripts(text: str) -> list[str]:
@@ -17,7 +26,7 @@ def run_scripts(text: str) -> list[str]:
             continue
         value = match.group("value").strip()
         if not value or value[0] not in "|>":
-            scripts.append(value)
+            scripts.append(unquote(value))
             continue
         key_indent = len(match.group("indent")) + (
             2 if lines[index - 1].lstrip().startswith("-") else 0

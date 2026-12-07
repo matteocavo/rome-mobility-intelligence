@@ -35,6 +35,7 @@ PyJWT==2.15.1
 pytest==9.2.0
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.4
+PyYAML==6.0.3
 pytz==2026.6
 requests==2.34.2
 ruff==0.17.5
