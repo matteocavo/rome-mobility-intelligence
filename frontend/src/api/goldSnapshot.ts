@@ -5,7 +5,8 @@
  */
 import { parseObserved, type AnalyticsView, type ObservedAnalytics } from './analytics';
 
-export type GoldSnapshotErrorCode = 'GOLD_SNAPSHOT_MISSING' | 'GOLD_SNAPSHOT_INVALID' | 'GOLD_SNAPSHOT_NETWORK';
+export type GoldSnapshotErrorCode = 'GOLD_SNAPSHOT_MISSING' | 'GOLD_SNAPSHOT_HTTP' | 'GOLD_SNAPSHOT_NETWORK' |
+  'GOLD_SNAPSHOT_TIMEOUT' | 'GOLD_SNAPSHOT_TOO_LARGE' | 'GOLD_SNAPSHOT_CHECKSUM' | 'GOLD_SNAPSHOT_INVALID';
 export class GoldSnapshotError extends Error {
   constructor(readonly code: GoldSnapshotErrorCode) { super(code); }
 }
@@ -145,13 +146,13 @@ function temporalSourceShape(t: unknown): boolean {
   return (t.period_from === null && t.period_to === null) || (isoDate(t.period_from) && isoDate(t.period_to));
 }
 
-/** Verify bytes + checksum text, then the closed snapshot contract. Throws only INVALID. */
+/** Verify bytes + checksum text, then the closed snapshot contract. Throws CHECKSUM (digest mismatch) or INVALID. */
 export async function verifyGoldSnapshot(bytes: ArrayBuffer, checksumText: string): Promise<{ snapshot: GoldSnapshot; checksum: string }> {
-  if (bytes.byteLength === 0 || bytes.byteLength > MAX_SNAPSHOT_BYTES) throw invalid();
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_SNAPSHOT_BYTES) throw new GoldSnapshotError(bytes.byteLength === 0 ? 'GOLD_SNAPSHOT_INVALID' : 'GOLD_SNAPSHOT_TOO_LARGE');
   const match = typeof checksumText === 'string' ? CHECKSUM_LINE.exec(checksumText) : null;
   if (!match || !SHA256.test(match[1])) throw invalid();
   const actual = await sha256Hex(bytes);
-  if (actual !== match[1]) throw invalid();
+  if (actual !== match[1]) throw new GoldSnapshotError('GOLD_SNAPSHOT_CHECKSUM');
   let raw: any;
   try { raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { throw invalid(); }
   if (!isObject(raw) || !sameKeys(raw, ROOT_KEYS) || !isObject(raw.attribution) ||
@@ -181,29 +182,129 @@ export async function verifyGoldSnapshot(bytes: ArrayBuffer, checksumText: strin
 }
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
-function assetUrl(name: string): string {
-  const base = (import.meta as any).env?.BASE_URL ?? '/';
-  return `${base}data/gold/${name}`;
+export interface LoadOptions {
+  /**
+   * Deadline of one attempt (both assets, then the asynchronous SHA-256 step), in ms. It bounds
+   * every asynchronous wait; the synchronous JSON parse and contract check of at most 1,000,000
+   * bytes cannot be pre-empted and run after the last wait, so they are not counted in it.
+   */
+  timeoutMs?: number;
+  /** Delay before the single retry that follows a checksum mismatch. */
+  retryDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
 }
-async function readAsset(name: string, fetchImpl: FetchLike): Promise<ArrayBuffer> {
+export const FETCH_TIMEOUT_MS = 15_000;
+export const CHECKSUM_RETRY_DELAY_MS = 1_000;
+const MAX_CHECKSUM_BYTES = 1_024;  // the canonical checksum line is 79 bytes
+function assetUrl(name: string, attempt: number): string {
+  const base = (import.meta as any).env?.BASE_URL ?? '/';
+  // the retry bypasses a CDN edge that may still hold the other asset of an older publication
+  return `${base}data/gold/${name}${attempt > 0 ? `?retry=${Date.now()}` : ''}`;
+}
+/** Rejects as soon as the attempt is aborted, even if the underlying promise ignores the signal. */
+function guarded<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(v => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      e => { signal.removeEventListener('abort', onAbort); reject(e); });
+  });
+}
+class Timeout extends Error {}
+const failure = (error: unknown) => error instanceof GoldSnapshotError ? error
+  : new GoldSnapshotError(error instanceof Timeout ? 'GOLD_SNAPSHOT_TIMEOUT' : 'GOLD_SNAPSHOT_NETWORK');
+
+/**
+ * Bounded streaming read: stops (and cancels the body) as soon as `limit` bytes are exceeded.
+ * There is deliberately no fallback to `response.arrayBuffer()`: a body that is not exposed as a
+ * readable stream could only be read without a size bound, so it is refused (NETWORK). A null
+ * body (no content at all) is an empty read. On any failure (size, abort/timeout, stream error)
+ * the reader is cancelled; on success its lock is released.
+ */
+async function readBody(response: Response, limit: number, signal: AbortSignal): Promise<ArrayBuffer> {
+  if (response.body === null) return new ArrayBuffer(0);
+  const reader = typeof response.body?.getReader === 'function' ? response.body.getReader() : null;
+  if (!reader) throw new GoldSnapshotError('GOLD_SNAPSHOT_NETWORK');
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await guarded(reader.read(), signal);
+      if (done) break;
+      if (!(value instanceof Uint8Array)) throw new GoldSnapshotError('GOLD_SNAPSHOT_NETWORK');
+      total += value.byteLength;
+      if (total > limit) throw new GoldSnapshotError('GOLD_SNAPSHOT_TOO_LARGE');
+      chunks.push(value);
+    }
+  } catch (error) {
+    void reader.cancel(error).catch(() => undefined);
+    throw error;
+  }
+  reader.releaseLock();
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+  return out.buffer;
+}
+/** Releases a body that will not be read (error status, declared oversize, redirect). */
+function discard(response: Response): void {
+  try { void response.body?.cancel?.().catch(() => undefined); } catch { /* already locked or consumed */ }
+}
+async function readAsset(name: string, limit: number, fetchImpl: FetchLike, signal: AbortSignal, attempt: number): Promise<ArrayBuffer> {
   let response: Response;
-  try { response = await fetchImpl(assetUrl(name), { cache: 'no-cache', credentials: 'omit' }); }
-  catch { throw new GoldSnapshotError('GOLD_SNAPSHOT_NETWORK'); }
-  if (response.status === 404) throw new GoldSnapshotError('GOLD_SNAPSHOT_MISSING');
-  if (!response.ok) throw new GoldSnapshotError('GOLD_SNAPSHOT_NETWORK');
-  const declared = Number(response.headers?.get?.('content-length') ?? 0);
-  if (declared > MAX_SNAPSHOT_BYTES) throw invalid();
-  let bytes: ArrayBuffer;
-  try { bytes = await response.arrayBuffer(); } catch { throw new GoldSnapshotError('GOLD_SNAPSHOT_NETWORK'); }
-  if (bytes.byteLength > MAX_SNAPSHOT_BYTES) throw invalid();
-  return bytes;
+  try {
+    response = await guarded(fetchImpl(assetUrl(name, attempt),
+      { cache: 'no-cache', credentials: 'omit', redirect: 'error', signal }), signal);
+  } catch (error) { throw failure(error); }
+  // redirect: 'error' makes fetch reject; an opaque or followed redirect is refused all the same
+  let refusal: GoldSnapshotError | null = null;
+  if (response.type === 'opaqueredirect' || response.redirected) refusal = new GoldSnapshotError('GOLD_SNAPSHOT_NETWORK');
+  else if (response.status === 404) refusal = new GoldSnapshotError('GOLD_SNAPSHOT_MISSING');
+  else if (!response.ok) refusal = new GoldSnapshotError('GOLD_SNAPSHOT_HTTP');
+  else if (Number(response.headers?.get?.('content-length') ?? 0) > limit) refusal = new GoldSnapshotError('GOLD_SNAPSHOT_TOO_LARGE');
+  if (refusal) { discard(response); throw refusal; }
+  try { return await readBody(response, limit, signal); } catch (error) { throw failure(error); }
+}
+async function attemptLoad(fetchImpl: FetchLike, attempt: number, timeoutMs: number) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Timeout('timeout')), timeoutMs);
+  try {
+    const [data, sum] = await Promise.all([
+      readAsset('observed.json', MAX_SNAPSHOT_BYTES, fetchImpl, controller.signal, attempt),
+      readAsset('observed.json.sha256', MAX_CHECKSUM_BYTES, fetchImpl, controller.signal, attempt),
+    ]);
+    let text: string;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(sum); } catch { throw invalid(); }
+    // The asynchronous SHA-256 step is under the same deadline: a stalled digest ends the attempt.
+    try { return await guarded(verifyGoldSnapshot(data, text), controller.signal); } catch (error) { throw failure(error); }
+  } finally {
+    clearTimeout(timer);
+    controller.abort();  // releases the other asset if one failed early
+  }
 }
 
-/** Load, verify and classify the snapshot. An obsolete snapshot is still returned (explicit status). */
-export async function loadGoldSnapshot(fetchImpl: FetchLike = (u, i) => fetch(u, i), now: number = Date.now()): Promise<LoadedGoldSnapshot> {
-  const [data, sum] = await Promise.all([readAsset('observed.json', fetchImpl), readAsset('observed.json.sha256', fetchImpl)]);
-  let text: string;
-  try { text = new TextDecoder('utf-8', { fatal: true }).decode(sum); } catch { throw invalid(); }
-  const { snapshot, checksum } = await verifyGoldSnapshot(data, text);
+/**
+ * Load, verify and classify the snapshot. An obsolete snapshot is still returned (explicit status).
+ * One retry only, and only after CHECKSUM_MISMATCH (a CDN serving the JSON of one publication with
+ * the checksum of another): both assets are fetched again, after a short delay. No retry after a
+ * 404, an HTTP/network error, a timeout or a schema error; never a fallback to unverified data.
+ * Time bound (asynchronous waits only): at most 2 x timeoutMs + retryDelayMs, i.e. about 31 s
+ * with the defaults, plus the synchronous parse/validation time of each attempt. This is not a
+ * wall-clock guarantee: timers can fire late on a throttled or suspended tab.
+ */
+export async function loadGoldSnapshot(fetchImpl: FetchLike = (u, i) => fetch(u, i), now: number = Date.now(),
+  options: LoadOptions = {}): Promise<LoadedGoldSnapshot> {
+  const timeoutMs = options.timeoutMs ?? FETCH_TIMEOUT_MS;
+  const sleep = options.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  let verified: { snapshot: GoldSnapshot; checksum: string };
+  try {
+    verified = await attemptLoad(fetchImpl, 0, timeoutMs);
+  } catch (error) {
+    if (!(error instanceof GoldSnapshotError) || error.code !== 'GOLD_SNAPSHOT_CHECKSUM') throw error;
+    await sleep(options.retryDelayMs ?? CHECKSUM_RETRY_DELAY_MS);
+    verified = await attemptLoad(fetchImpl, 1, timeoutMs);
+  }
+  const { snapshot, checksum } = verified;
   return { snapshot, checksum, ...snapshotStatus(snapshot.source_watermark, now, snapshot.refreshed_at) };
 }

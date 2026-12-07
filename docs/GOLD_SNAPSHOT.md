@@ -1,7 +1,8 @@
 # Gold historical snapshot (F1–F3 preparation — offline)
 
-Status (2026-12-07): **F1, F2 and the F3 preparation are implemented locally and tested offline;
-nothing is activated or committed.** F2 was measured with two read-only dry-runs on Databricks
+Status (2026-12-07): **F1, F2 and the F3 preparation are merged to `main` (PR #78, merge commit
+`67f8c175`) but inactive**: both gates closed, task 15 not applied, no `gold-snapshot` branch, no
+real data published, UI on the live source. Pre-activation hardening is tracked in milestone M1.** F2 was measured with two read-only dry-runs on Databricks
 (no write, no publication). Architecture review: GO (ChatGPT); activation: NO-GO until the review
 corrections below are verified, the independent code review (Codex, from 10 Dec) is done and the
 licence/reuse gate is cleared (Roma Servizi per la Mobilità reply, Databricks Free Edition terms).
@@ -66,7 +67,10 @@ Decompression is bounded (2,000,000 bytes), base64/sha are strict, trailing gzip
 ## Publication safety
 
 * **Concurrency**: `concurrency: gold-snapshot`, no cancellation; pushes are fast-forward only.
-* **Idempotency**: same `refresh_id`/watermark/sha → `unchanged`, no commit, no deploy.
+* **Idempotency**: same `refresh_id` and same content → `unchanged`, no commit. `unchanged`
+  is not "nothing to do": `deploy_needed` is `true` unless Pages already serves exactly the branch
+  checksum (or `false` only when the probe positively confirms it), so a duplicate can recover a
+  missed Pages deployment. `rejected_out_of_order` always has `deploy_needed=false`.
 * **Out of order**: a release with a different `refresh_id` is published only if it does not
   regress on any comparable field (`refreshed_at`, `source_watermark`, and `source_version` when
   both releases record it for the same `source_table`) **and** advances strictly on at least one.
@@ -102,9 +106,10 @@ Decompression is bounded (2,000,000 bytes), base64/sha are strict, trailing gzip
 * **Retention**: history is compacted (orphan commit + `--force-with-lease`) after 400
   publications (`RMI_GOLD_SNAPSHOT_MAX_PUBLICATIONS`); the latest valid snapshot is always kept.
 * **Pages coordination** (`GITHUB_TOKEN` pushes do not trigger workflows): the publisher
-  explicitly runs `gh workflow run pages.yml --ref main` only when `status=published`.
-  Pages shares `group: github-pages` (no cancel), so deployments serialise; unchanged/rejected
-  runs trigger nothing (no loops, no duplicate deploys).
+  explicitly runs `gh workflow run pages.yml --ref main` only when `deploy_needed=true`: after
+  `published`, or after `unchanged` when Pages does not provably serve the branch checksum.
+  Pages shares `group: github-pages` (no cancel), so deployments serialise; rejected runs and
+  in-sync duplicates trigger nothing (no loops, no duplicate deploys).
 * **Pre-deploy validation**: `scripts/stage_gold_snapshot.py` re-verifies the branch content.
   Branch missing → nothing shipped; invalid → build fails and the previous deployment stays.
 * **Security**: inputs only via `env:` (never `${{ }}` inside `run`), actions pinned to SHAs,
@@ -190,6 +195,43 @@ builds with `VITE_GOLD_SOURCE=snapshot`. The section text names the source actua
 OBSOLETO without a reload. **Custom date ranges are not implemented yet**: the snapshot keeps the
 original grain (`temporal_source`) so they can be added without a schema change; until then the
 date inputs stay visible but disabled in snapshot mode.
+
+Network robustness (M1-3): each attempt fetches both files with `redirect: 'error'`,
+`credentials: 'omit'` and an `AbortController` timeout of 15 s (`GOLD_SNAPSHOT_TIMEOUT`); bodies
+are read as a stream and cut at 1,000,000 bytes for `observed.json` (1,024 for the checksum file)
+without downloading the rest (`GOLD_SNAPSHOT_TOO_LARGE`). HTTP errors (`GOLD_SNAPSHOT_HTTP`, 404 is
+`GOLD_SNAPSHOT_MISSING`), network errors and redirects (`GOLD_SNAPSHOT_NETWORK`), checksum
+mismatch (`GOLD_SNAPSHOT_CHECKSUM`) and schema errors (`GOLD_SNAPSHOT_INVALID`) stay distinct.
+Exactly one retry, ~1 s later, follows a checksum mismatch only (a CDN edge serving the JSON of one
+publication with the checksum of another): both files are fetched again with a cache-busting query.
+There is no retry after a 404, an HTTP/network error, a timeout or a schema error, no loop, and
+never a fallback to unverified data.
+
+Reading and time limits, stated precisely:
+
+- The body is read only through its `ReadableStream`. There is no fallback to
+  `response.arrayBuffer()`: a response that does not expose a readable stream is refused
+  (`GOLD_SNAPSHOT_NETWORK`), because it could only be read without a size bound. On a size
+  overrun, a timeout or a stream error the reader is cancelled; after a complete read its lock is
+  released. A body that will not be read (error status, declared oversize, redirect) is cancelled.
+- The 15 s deadline of an attempt covers the requests, the body reads and the asynchronous SHA-256
+  verification. It does not cover the synchronous JSON parse and contract check (at most
+  1,000,000 bytes), which cannot be pre-empted in the browser main thread.
+- Upper bound of the asynchronous waits: 2 × 15 s + 1 s ≈ 31 s when a checksum mismatch triggers
+  the single retry, 15 s otherwise. This is a bound on timers, not a wall-clock guarantee: browsers
+  can delay timers on a throttled or suspended tab.
+- Whether the cache-busting retry reaches a fresh copy depends on the CDN honouring the query
+  string; the real CDN behaviour is validated in M2 (activation), not here.
+
+In snapshot mode the file is fetched and verified once; the four views stay in memory and tab
+changes only switch the displayed view (no fetch, no hashing). The button becomes an explicit
+"Ricarica snapshot Gold" refresh. A tab changed while loading shows the selected view when the
+load completes. The freshness banner is shown only next to loaded data, never next to the idle
+state. Live mode is unchanged (one request per view, on demand).
+
+`frontend/scripts/check-production-build.mjs` checks the Gold assets of the real artifact:
+`VITE_GOLD_SOURCE=snapshot` requires `data/gold/observed.json` and its canonical, matching
+checksum; any other value requires that no Gold asset is present at all (revocation).
 
 ## `PUBLICATION.json` contract (`meta_version` 2)
 
@@ -301,12 +343,20 @@ estimated ~140 KB (1.2x payload JSON, extrapolated from a synthetic of the same 
 
 ## Observability: Databricks `SUCCESS` is not publication success
 
-The notebook returns `status` (`OK | OVER_BUDGET | ABORTED`) plus `error_code` in its exit value
-while the Databricks `result_state` is `SUCCESS` (the first F2 run was `SUCCESS` with `ABORTED`).
-Therefore the future publisher task must (a) treat only `status == OK` as dispatchable, (b) surface
-any other status as a distinct, visible signal — failing task 15 itself (it is a leaf task after the
-Gold release, so a failure never changes the Gold release, Persist or the scoring gate) and writing
-the code to the run output — and (c) never reuse the pipeline's result for publication state. In
+Actual behaviour of `databricks/15_gold_snapshot.py` (verified on the code, not executed in
+publish mode):
+
+* `mode=dry_run`: the report (`status` `OK | OVER_BUDGET | ABORTED` plus `error_code`) is printed
+  and returned as the notebook exit value; the Databricks `result_state` is `SUCCESS` whatever the
+  status (the first F2 run was `SUCCESS` with `ABORTED`).
+* `mode=publish`: the report is printed to the run output first; then any status other than `OK`
+  or `PUBLICATION_DISABLED` (`OVER_BUDGET`, `ABORTED`, `DISPATCH_FAILED`) raises `SnapshotAbort`
+  with the `error_code` (or the status) as its only message, so task 15 ends **FAILED** and no exit
+  value is returned. `OK` means the dispatch was accepted (HTTP 204) by GitHub, **not** that the
+  snapshot was published (`published` stays `false`). Task 15 is a leaf task after the Gold
+  release: its failure never changes the Gold release, Persist or the scoring gate.
+
+The pipeline result is never reused as publication state. In
 GitHub the publication state is the `gold-snapshot` workflow conclusion and its step summary
 (`status`, `error_code`, `deploy_needed`). The last valid snapshot stays served in every failure.
 

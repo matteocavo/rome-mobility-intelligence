@@ -25,6 +25,7 @@ from app.contracts.gold_snapshot import (
 from app.services import gold_snapshot as gs
 from scripts import publish_gold_snapshot as publisher
 from scripts import stage_gold_snapshot as stager
+from tests.workflow_utils import run_scripts
 
 REFRESH = "3d9edaf0-69d4-4316-86f3-e759fde9af25"
 WATERMARK = datetime(2026, 12, 3, 12, 29, 37, tzinfo=timezone.utc)
@@ -534,8 +535,8 @@ def test_publish_workflow_is_gated_least_privilege_and_injection_safe():
     assert "contents: write" in text and "actions: write" in text
     assert "secrets." not in text and "pull_request" not in text and "pages: write" not in text
     # inputs reach the shell only through env: never interpolated into a run script
-    run_lines = [line for line in text.splitlines() if line.strip().startswith(("- run:", "run:"))]
-    assert run_lines and not any("${{" in line for line in run_lines)
+    scripts = run_scripts(text)  # inline and multi-line `run: |` blocks alike
+    assert scripts and not any("${{" in script for script in scripts)
     assert "inputs.payload }}" in text and "GOLD_PAYLOAD: ${{ inputs.payload }}" in text
     assert "steps.publish.outputs.deploy == 'true'" in text
     assert "gh workflow run pages.yml --ref main" in text

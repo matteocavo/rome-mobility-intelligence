@@ -1,6 +1,8 @@
 # Review packet for the independent code review (Codex, from 10 Dec)
 
-Scope: branch `feat/gold-snapshot-f1` (F1 + F2 + F3 preparation + review corrections). Review status:
+Historical review packet. The branch `feat/gold-snapshot-f1` was merged to `main` through PR #78
+(merge commit `67f8c175`); the follow-up hardening is tracked in milestone M1.
+Scope at review time: branch `feat/gold-snapshot-f1` (F1 + F2 + F3 preparation + review corrections). Review status:
 architecture GO (ChatGPT, corrections applied locally); independent code review (Codex) pending from
 10 Dec; activation NO-GO until then. Earlier diagnosis/plan are in the offline evidence folders and
 are **not** to be repeated.

@@ -16,7 +16,7 @@ const ISSUE_TEXT: Record<string, [string, string]> = {
     INVALID_TIME: ['Data non interpretabile: la freschezza non può essere verificata.', 'Unreadable date: freshness cannot be verified.'],
 };
 /** Keeps a malformed view from unmounting the page: the section shows an error instead. */
-class ViewBoundary extends React.Component<{ language: Language; children: React.ReactNode }, { failed: boolean }> {
+export class ViewBoundary extends React.Component<{ language: Language; children: React.ReactNode }, { failed: boolean }> {
     state = { failed: false };
     static getDerivedStateFromError() { return { failed: true }; }
     render() {
@@ -29,6 +29,10 @@ const ERROR_TEXT: Record<string, [string, string]> = {
     GOLD_SNAPSHOT_MISSING: ['Snapshot Gold non ancora pubblicato. Nessun dato sostitutivo generato.', 'Gold snapshot not published yet. No replacement data generated.'],
     GOLD_SNAPSHOT_INVALID: ['Snapshot Gold non valido o corrotto: scartato. Nessun dato sostitutivo generato.', 'Gold snapshot invalid or corrupted: discarded. No replacement data generated.'],
     GOLD_SNAPSHOT_NETWORK: ['Snapshot Gold non raggiungibile (rete). Riprova più tardi.', 'Gold snapshot unreachable (network). Try again later.'],
+    GOLD_SNAPSHOT_HTTP: ['Snapshot Gold non disponibile (errore del server). Riprova più tardi.', 'Gold snapshot unavailable (server error). Try again later.'],
+    GOLD_SNAPSHOT_TIMEOUT: ['Snapshot Gold non ricevuto entro 15 secondi. Riprova più tardi.', 'Gold snapshot not received within 15 seconds. Try again later.'],
+    GOLD_SNAPSHOT_TOO_LARGE: ['Snapshot Gold oltre il limite di 1 MB: scartato. Nessun dato sostitutivo generato.', 'Gold snapshot over the 1 MB limit: discarded. No replacement data generated.'],
+    GOLD_SNAPSHOT_CHECKSUM: ['Snapshot Gold e checksum non corrispondono anche dopo un nuovo tentativo: scartato. Nessun dato sostitutivo generato.', 'Gold snapshot and checksum still differ after one retry: discarded. No replacement data generated.'],
     GOLD_LIVE_UNAVAILABLE: ['Analisi Gold non disponibili o richiesta non valida. Le altre sezioni restano utilizzabili. Nessun dato sostitutivo generato.', 'Gold analytics unavailable or invalid request. Other sections remain usable. No replacement data generated.'],
 };
 export const FRESHNESS_TICK_MS = 60_000;
@@ -76,7 +80,7 @@ export function HistoricalAnalytics({ language }: {
     const [view, setView] = useState<AnalyticsView>('overview');
     const [data, setData] = useState<ObservedAnalytics | null>(null), [state, setState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
     const [from, setFrom] = useState(''), [to, setTo] = useState('');
-    const generation = useRef(0);
+    const generation = useRef(0), viewRef = useRef<AnalyticsView>('overview');
     const [errorCode, setErrorCode] = useState('GOLD_LIVE_UNAVAILABLE'), [loaded, setLoaded] = useState<LoadedGoldSnapshot | null>(null);
     useEffect(() => () => { ++generation.current; }, []);
     const [now, setNow] = useState(() => Date.now());
@@ -93,11 +97,13 @@ export function HistoricalAnalytics({ language }: {
             result = await getObserved(next, next === 'temporal' ? from : undefined, next === 'temporal' ? to : undefined);
         }
         else {
+            // snapshot mode: one fetch + verification serves all four views; the result goes to
+            // the tab selected when it arrives (tabs may change while it loads)
             const snapshot = await loadGoldSnapshot();
             if (n !== generation.current)
                 return;
             setLoaded(snapshot);
-            result = snapshot.snapshot.views[next];
+            result = snapshot.snapshot.views[viewRef.current];
         }
         if (n === generation.current) {
             setData(result);
@@ -111,16 +117,29 @@ export function HistoricalAnalytics({ language }: {
             setState('error');
         }
     } };
+    const selectView = (v: AnalyticsView) => {
+        setView(v);
+        viewRef.current = v;
+        if (LIVE_SOURCE) {  // live endpoint: one request per view, on demand (unchanged)
+            ++generation.current;
+            setData(null);
+            setState('idle');
+        }
+        else if (loaded && state === 'ready') {
+            setData(loaded.snapshot.views[v]);  // already verified in memory: no fetch, no hashing
+        }
+        // while loading, the in-flight result is shown for the newly selected tab
+    };
     return <section id="history" className="my-6 p-4 sm:p-5 bg-white border border-[#E5E7EB] rounded-xl shadow-xs" aria-busy={state === 'loading'}>
     <h2 className="font-bold text-lg">{it ? 'Analisi storiche osservate' : 'Observed Historical Analytics'}</h2>
     <p className="text-xs text-gray-600 mt-1">{LIVE_SOURCE ? (it ? 'Storico Gold distinto dall’archivio delle predizioni Neon. Sorgente: endpoint live (diagnostica), caricamento su richiesta; non avvia il warehouse.' : 'Gold history is separate from the Neon prediction archive. Source: live endpoint (diagnostics), loaded on demand; it does not start the warehouse.') : (it ? 'Storico Gold distinto dall’archivio delle predizioni Neon. Sorgente: snapshot statico verificato; nessuna richiesta a Databricks né al warehouse.' : 'Gold history is separate from the Neon prediction archive. Source: verified static snapshot; no Databricks or warehouse request.')}</p>
-    <div className="flex flex-wrap gap-2 my-3">{(['overview', 'routes', 'stops', 'temporal'] as AnalyticsView[]).map((v, i) => <button key={v} aria-pressed={view === v} onClick={() => { ++generation.current; setView(v); setData(null); setState('idle'); }} className={`border rounded px-3 py-2 min-h-[44px] text-sm ${view === v ? 'bg-[#8E001C] text-white' : 'bg-white'}`}>{(it ? ['Rete', 'Linee', 'Fermate', 'Tempo'] : ['Network', 'Routes', 'Stops', 'Time'])[i]}</button>)}</div>
+    <div className="flex flex-wrap gap-2 my-3">{(['overview', 'routes', 'stops', 'temporal'] as AnalyticsView[]).map((v, i) => <button key={v} aria-pressed={view === v} onClick={() => selectView(v)} className={`border rounded px-3 py-2 min-h-[44px] text-sm ${view === v ? 'bg-[#8E001C] text-white' : 'bg-white'}`}>{(it ? ['Rete', 'Linee', 'Fermate', 'Tempo'] : ['Network', 'Routes', 'Stops', 'Time'])[i]}</button>)}</div>
     {view === 'temporal' && <div className="flex flex-wrap gap-3 text-xs mb-3"><label>{it ? 'Data di servizio da' : 'Service date from'} <input type="date" value={from} onChange={e => { ++generation.current; setData(null); setState('idle'); setFrom(e.target.value); }} disabled={!LIVE_SOURCE} className="border rounded p-2"/></label><label>{it ? 'a' : 'to'} <input type="date" value={to} onChange={e => { ++generation.current; setData(null); setState('idle'); setTo(e.target.value); }} disabled={!LIVE_SOURCE} className="border rounded p-2"/></label>{!LIVE_SOURCE && <p role="note">{it ? 'Intervalli personalizzati non ancora disponibili: lo snapshot statico mostra gli ultimi 28 giorni di servizio pubblicati (schema pronto per intervalli futuri).' : 'Custom ranges are not available yet: the static snapshot shows the last 28 published service days (schema ready for future ranges).'}</p>}<p>{it ? 'Massimo 31 giorni; senza selezione: ultimi 28 giorni del feed pubblicato. Nessun filtro combinato per linea.' : 'Maximum 31 days; default: last 28 days of the published feed. No combined route filter.'}</p></div>}
-    <button disabled={state === 'loading' || (LIVE_SOURCE && view === 'temporal' && (!!from !== !!to || !!from && !!to && (to < from || (Date.parse(to) - Date.parse(from)) / 86400000 > 30)))} onClick={() => void load()} className="border border-[#8E001C] rounded px-3 py-2 min-h-[44px] text-sm text-[#8E001C] disabled:opacity-50">{it ? 'Carica aggregati Gold' : 'Load Gold aggregates'}</button>
+    <button disabled={state === 'loading' || (LIVE_SOURCE && view === 'temporal' && (!!from !== !!to || !!from && !!to && (to < from || (Date.parse(to) - Date.parse(from)) / 86400000 > 30)))} onClick={() => void load()} className="border border-[#8E001C] rounded px-3 py-2 min-h-[44px] text-sm text-[#8E001C] disabled:opacity-50">{!LIVE_SOURCE && loaded ? (it ? 'Ricarica snapshot Gold' : 'Reload Gold snapshot') : (it ? 'Carica aggregati Gold' : 'Load Gold aggregates')}</button>
     {state === 'idle' && <p role="status" className="text-sm mt-3">{it ? 'Aggregati non ancora richiesti.' : 'Aggregates have not been requested yet.'}</p>}
     {state === 'loading' && <p role="status" className="text-sm mt-3">{it ? 'Caricamento aggregati…' : 'Loading aggregates…'}</p>}
     {state === 'error' && <p role="alert" data-error-code={errorCode} className="text-sm mt-3">{ERROR_TEXT[errorCode][it ? 0 : 1]} <span className="text-gray-500">[{errorCode}]</span> {it ? 'Le altre sezioni restano utilizzabili.' : 'Other sections remain usable.'}</p>}
-    {!LIVE_SOURCE && loaded && state !== 'loading' && <SnapshotStatusBanner loaded={loaded} language={language} now={now}/>}
+    {!LIVE_SOURCE && loaded && state === 'ready' && <SnapshotStatusBanner loaded={loaded} language={language} now={now}/>}
     {data && <ViewBoundary key={`${data.view}:${data.release_id}`} language={language}><ObservedAnalyticsContent data={data} language={language}/></ViewBoundary>}
   </section>;
 }

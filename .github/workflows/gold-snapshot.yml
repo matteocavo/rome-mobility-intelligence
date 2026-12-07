@@ -1,7 +1,8 @@
 name: Publish Gold historical snapshot
 # Receives a compressed Gold payload from the Databricks job (workflow_dispatch), validates it
-# offline, publishes it atomically to the data branch `gold-snapshot` and, only when a new
-# snapshot was really published, explicitly triggers the Pages deployment.
+# offline, publishes it atomically to the data branch `gold-snapshot` and explicitly triggers the
+# Pages deployment only when deploy_needed: a new snapshot was published, or a duplicate found that
+# Pages does not serve the branch checksum (recovery of a missed deployment).
 # Disabled until the repository variable RMI_GOLD_SNAPSHOT_ENABLED is 'true' (licence gate).
 on:
   workflow_dispatch:

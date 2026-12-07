@@ -1,15 +1,15 @@
 # Gold snapshot — F3 activation and rollback plan (PREPARED, NOT EXECUTED)
 
 Every step below needs its own explicit authorisation. Order matters; stop at the first error, no
-automatic rollback. Nothing here is applied by this branch.
+automatic rollback. Nothing here has been applied.
 
 ## Preconditions (all must hold)
 1. Independent code review (Codex, from 10 Dec) done; findings fixed.
 2. **Licence gate**: reuse conditions of the Gold aggregates verified (Roma Servizi per la Mobilità
    reply, Databricks Free Edition terms). Until then `RMI_GOLD_SNAPSHOT_ENABLED` stays unset.
-3. F1/F2 branch merged to `main` through the normal PR (workflows must exist on `main`, the
-   dispatch targets `ref: main`). Merging alone changes nothing for users: the gate is closed and
-   the UI stays on the live endpoint.
+3. Done: F1/F2 merged to `main` through PR #78 (merge commit `67f8c175`); the workflows exist on
+   `main` and the dispatch targets `ref: main`. Merging alone changed nothing for users: the gates
+   are closed and the UI stays on the live endpoint. The M1 hardening must also be merged first.
 4. PAT of task 14 (secret scope `rmi_github`, key `persist_dispatch_token`) is a fine-grained token
    limited to this repository with *Actions: read/write* only, not expired.
 5. No active job run; the next hh:31 cycle is more than 30 minutes away; warehouse untouched.
