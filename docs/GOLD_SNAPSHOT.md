@@ -67,7 +67,36 @@ Decompression is bounded (2,000,000 bytes), base64/sha are strict, trailing gzip
 
 * **Concurrency**: `concurrency: gold-snapshot`, no cancellation; pushes are fast-forward only.
 * **Idempotency**: same `refresh_id`/watermark/sha → `unchanged`, no commit, no deploy.
-* **Out of order**: an older snapshot is `rejected_out_of_order`; the branch never moves back.
+* **Out of order**: a release with a different `refresh_id` is published only if it does not
+  regress on any comparable field (`refreshed_at`, `source_watermark`, and `source_version` when
+  both releases record it for the same `source_table`) **and** advances strictly on at least one.
+  Anything else (older, mixed, or identical ordering values) is `rejected_out_of_order`; two
+  different releases with identical ordering values are never both accepted. Metadata written
+  before `source_version` was recorded is compared on timestamps only; a version is never invented.
+* **Same `refresh_id`**: idempotent (`unchanged`) when content and provenance are identical,
+  `REFRESH_ID_CONFLICT` otherwise. With a corrupt current snapshot the same release may repair it
+  only if both its ordering identity and its `content_digest` equal those recorded in
+  `PUBLICATION.json`. `content_digest` is the SHA-256 of the canonical comparable form of the
+  snapshot (everything except `generated_at`, `producer_job_run_id`, `payload_sha256` and each
+  view's `query_generated_at`), so a re-run of the same release by another job run repairs it,
+  while different counts, versions or provenance are `REFRESH_ID_CONFLICT`. Legacy metadata has
+  no content identity: same-release repair is then refused (`RECOVERY_IDENTITY_UNAVAILABLE`) and
+  the branch is repaired by the next strictly newer release.
+* **Temporal anomalies**: the publisher refuses (`FUTURE_TIMESTAMP`) a release whose
+  `refreshed_at` or `source_watermark` is after its own UTC clock (the GitHub runner), before the
+  branch is read; the rollback script applies the same rule to the snapshot it would promote.
+  `HistoricalAnalytics` keeps its own check against the wall clock.
+* **Provenance**: `GOLD_SOURCE_RUN_ID` is mandatory (`SOURCE_RUN_MISSING`), a positive integer of
+  at most 20 digits (`SOURCE_RUN_INVALID`) equal to `producer.job_run_id`
+  (`SOURCE_RUN_MISMATCH`), all checked before the remote is contacted.
+* **Remote resolution**: publisher and staging resolve the exact ref `refs/heads/gold-snapshot`
+  (`ls-remote` matches by suffix, so `refs/heads/backup/gold-snapshot` is never taken for the data
+  branch). A failed listing or fetch is `REMOTE_UNAVAILABLE` (publisher) or a classified remote
+  error (staging); nothing is published or staged from an unverifiable remote state.
+* **Checksum file**: exactly `<64 lowercase hex>`, two spaces, `observed.json` with an optional final LF
+  (no CR, no extra tokens, no other file name), identical in Python (`verify_snapshot_bytes`,
+  inherited by staging) and in the browser; cases are shared in
+  `frontend/tests/fixtures/gold/checksum-cases.json`.
 * **Atomicity**: tree + commit are built with git plumbing and published with one ref update;
   a failed push (`PUBLISH_CONFLICT`) leaves the previous commit as the live snapshot.
 * **Retention**: history is compacted (orphan commit + `--force-with-lease`) after 400
@@ -122,20 +151,38 @@ non-fast-forward operation in the design.
 Producer: `GATE_NOT_PASSED`, `MANIFEST_MISMATCH`, `CONTRACT_INVALID`, `PAYLOAD_INVALID`,
 `PAYLOAD_TOO_LARGE`, `DECOMPRESSION_LIMIT`, `CHECKSUM_MISMATCH`, `CHECKSUM_INVALID`,
 `SOURCE_RUN_INVALID`, `SOURCE_RUN_MISMATCH`, `PUBLISH_CONFLICT`, `REFRESH_ID_CONFLICT`,
-`ORDERING_FLOOR_UNAVAILABLE`,
-`REMOTE_UNAVAILABLE`, `SNAPSHOT_TOO_LARGE`, `INTERNAL_ERROR`; statuses
+`ORDERING_FLOOR_UNAVAILABLE`, `SOURCE_RUN_MISSING`, `FUTURE_TIMESTAMP`,
+`RECOVERY_IDENTITY_UNAVAILABLE`,
+`ROLLED_BACK_RELEASE_REJECTED`, `ROLLBACK_STATE_INVALID`, `PUBLICATION_META_INVALID`,
+`SEQUENCE_INVALID`, `REMOTE_UNAVAILABLE`, `SNAPSHOT_TOO_LARGE`, `INTERNAL_ERROR`; rollback also
+`BRANCH_ABSENT`, `NO_VALID_PREVIOUS`, `NOTHING_TO_ROLL_BACK`, `ROLLBACK_STATE_UNAVAILABLE`,
+`GIT_ERROR`; statuses
 `published | unchanged | rejected_out_of_order | failed`; staging: `BRANCH_INCOMPLETE`,
 `NETWORK_ERROR`, `ACCESS_ERROR`, `GITHUB_ERROR`, `REMOTE_ERROR`. Notebook statuses: `OK`,
 `OVER_BUDGET`, `ABORTED`, `DISPATCH_FAILED`, `PUBLICATION_DISABLED`.
 Browser: `GOLD_SNAPSHOT_MISSING`, `GOLD_SNAPSHOT_INVALID`, `GOLD_SNAPSHOT_NETWORK`; the freshness
 status (`AGGIORNATO` ≤6 h, `IN RITARDO` 6–24 h, `OBSOLETO` >24 h, measured on the operational
 watermark of the snapshot) is shown together with all effective dates and never replaces data.
+`FRESCHEZZA NON VERIFICABILE` (`UNVERIFIABLE`) is shown instead when a timestamp is not a valid
+instant (`INVALID_TIME`) or when the watermark or the Gold refresh is more than **300 seconds**
+after the device clock (`CLOCK_SKEW`, `CLOCK_SKEW_TOLERANCE_SECONDS`). In that case no age is
+computed, the snapshot is not discarded and its effective dates stay visible; it is never shown as
+AGGIORNATO. Within the 300 s tolerance a slightly future watermark counts as age 0. The tolerance
+concerns the browser only; the publisher has no tolerance (see Publication safety).
 
 ## Frontend
 
 `frontend/src/api/goldSnapshot.ts` fetches the two same-origin files, enforces the 1 MB cap,
-verifies SHA-256 with `crypto.subtle`, re-validates the contract and each view with the existing
-`parseObserved`. The legacy live endpoint `/public/analytics/observed` is kept temporarily
+verifies SHA-256 with `crypto.subtle`, then validates the closed contract of the Python model:
+exact root, view, item and bucket key sets, `attribution`, `temporal_source` (columns, row shape,
+period), positive numeric `producer_job_run_id`, `gold_versions` keys, real calendar dates,
+ISO-8601 instants (`T`, at most 6 fractional digits, `Z` or `±hh:mm` below 24:00), item
+`weekday` 1–7 and `hour` 0–23, and
+the view semantics (overview has exactly one row; routes/stops carry no buckets or period;
+temporal carries buckets over a service-date period and no items). Each view is then parsed with
+the existing `parseObserved`, unchanged and still shared with the live source. The overview
+renderer never indexes an empty `items` array, and a view that fails to render is contained by an
+error boundary in the section (other sections stay usable). The legacy live endpoint `/public/analytics/observed` is kept temporarily
 (compatibility and diagnostics) and is the default until `pages.yml` stages a verified snapshot and
 builds with `VITE_GOLD_SOURCE=snapshot`. The section text names the source actually configured
 (live endpoint or verified static snapshot). The banner recomputes the freshness status every
@@ -143,6 +190,72 @@ builds with `VITE_GOLD_SOURCE=snapshot`. The section text names the source actua
 OBSOLETO without a reload. **Custom date ranges are not implemented yet**: the snapshot keeps the
 original grain (`temporal_source`) so they can be added without a schema change; until then the
 date inputs stay visible but disabled in snapshot mode.
+
+## `PUBLICATION.json` contract (`meta_version` 2)
+
+Internal to the data branch and independent of `payload_version`. Written on every publication
+and rollback with all of: `meta_version`, `sequence`, `refresh_id`, `refreshed_at`,
+`source_watermark`, `source_table`, `source_version`, `sha256` (of `observed.json`),
+`content_digest`, `rollback_floor` (object or `null`) and `rolled_back_releases` (list); rollback
+commits add `restored` and the `replaced_*` fields. Reading an existing branch fails closed when:
+
+* a field is missing, null or malformed (`PUBLICATION_META_INVALID`, `SEQUENCE_INVALID`);
+* the metadata does not describe the snapshot at the root (`refresh_id`, `sha256` or
+  `content_digest` differ) (`PUBLICATION_META_INVALID`);
+* the protections are incoherent (`ROLLBACK_STATE_INVALID`): floor without list or list without
+  floor, incomplete or duplicate entries, more than 100 entries, an entry above the floor, the
+  root release listed as removed, or a rollback commit whose replaced release is not listed.
+
+`meta_version` must be exactly the integer `2` (not `true`, `2.0`, `"2"` or `null`); keys
+outside the contract are refused. The root identity (`refresh_id`, `refreshed_at`,
+`source_watermark`, `source_table`, `source_version`, `sha256`, `content_digest`) must match the
+valid snapshot at the root, otherwise `PUBLICATION_META_INVALID` and the branch is not touched.
+
+Legacy metadata (key `meta_version` absent, as written by the first publisher) is accepted only in
+the exact form that publisher produced: the keys `sequence`, `refresh_id`, `refreshed_at`,
+`source_watermark`, `sha256` and nothing else, with a non-negative integer sequence, a non-empty
+`refresh_id`, offset-aware instants and a lowercase SHA-256. Its root identity is checked on these
+fields only. Any other key, a missing key or a wrong type is `PUBLICATION_META_INVALID`
+(`SEQUENCE_INVALID` for the sequence); a legacy rollback commit (`restored`,
+`replaced_refresh_id`) cannot prove a floor and is `ROLLBACK_STATE_INVALID` (manual decision
+required, M2). The next publication rewrites it as `meta_version` 2. No data branch
+has been created yet, so no legacy file exists in practice.
+
+## Rollback protection (persistent)
+
+`PUBLICATION.json` holds two separate structures, written by the rollback script and carried
+forward unchanged by every later publication, rollback and compaction:
+
+* `rolled_back_releases`: the explicit list of removed releases (`refresh_id`, `refreshed_at`,
+  `source_watermark`, `source_table`, `source_version`), bounded to the latest 100 entries. A new
+  dispatch of any of them fails with `ROLLED_BACK_RELEASE_REJECTED`.
+* `rollback_floor`: the field-wise maximum of every removed release. A new release must be
+  strictly ahead of it (same rule as ordering), otherwise it is `rejected_out_of_order` with
+  `reason: ROLLBACK_FLOOR`. This also blocks older or intermediate releases and keeps covering
+  entries that fall out of the bounded list.
+
+A corrective release computed on the same feed (same watermark, later Gold refresh) passes the
+floor and is published; accepting it never shrinks either structure. The only release exempt from
+the floor is a verified repair of the release already registered at the branch root (for
+example the release restored by a rollback, whose snapshot later became corrupt): it must match
+the recorded ordering identity and `content_digest`, and it leaves the floor and the list
+unchanged.
+
+Bounded list guarantee: when more than 100 releases have been rolled back, the oldest entries
+leave `rolled_back_releases`. Their original payloads stay refused, because the floor is merged
+before the list is trimmed and every removed release is at or below it on all comparable fields;
+they are reported as `rejected_out_of_order` / `ROLLBACK_FLOOR` instead of
+`ROLLED_BACK_RELEASE_REJECTED`. What is lost for them is only the specific error code and the
+per-release record in the metadata. The guarantee concerns the **replay of the original
+payload** (and any release not strictly ahead of the floor); it is not a permanent uniqueness
+registry of identifiers: an expelled `refresh_id` is not remembered as such. Each rollback also records
+`replaced_refresh_id`, `replaced_refreshed_at`, `replaced_source_watermark` and
+`replaced_source_version`. When the current snapshot is corrupt, the identity of the removed
+release comes from the floor in `PUBLICATION.json`; if neither is usable the rollback stops with
+`ROLLBACK_STATE_UNAVAILABLE`. Unreadable protections (`ROLLBACK_STATE_INVALID`), a missing or
+unparseable `PUBLICATION.json` on an existing branch (`PUBLICATION_META_INVALID`) and a sequence
+that is not a non-negative integer (`SEQUENCE_INVALID`, booleans included) all fail closed with
+the branch untouched.
 
 ## Rollback and containment
 

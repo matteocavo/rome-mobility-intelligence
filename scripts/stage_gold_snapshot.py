@@ -16,6 +16,7 @@ from app.contracts.gold_snapshot import (
     CHECKSUM_FILE,
     SNAPSHOT_FILE,
     SnapshotError,
+    parse_checksum,
     verify_snapshot_bytes,
 )
 
@@ -64,7 +65,10 @@ def stage(ref: str, out: Path, *, repo=".", prefix=""):
     data, checksum = blob(SNAPSHOT_FILE), blob(CHECKSUM_FILE)
     if data is None or checksum is None:
         raise SnapshotError("BRANCH_INCOMPLETE", "a required snapshot file is missing")
-    snapshot = verify_snapshot_bytes(data, checksum.decode("utf-8", "ignore"))
+    text = parse_checksum(checksum)
+    if text is None:
+        raise SnapshotError("CHECKSUM_INVALID")
+    snapshot = verify_snapshot_bytes(data, text)
     atomic_write(out / SNAPSHOT_FILE, data)
     atomic_write(out / CHECKSUM_FILE, checksum)
     return {
@@ -75,13 +79,20 @@ def stage(ref: str, out: Path, *, repo=".", prefix=""):
 
 
 def fetch_and_stage(remote: str, branch: str, out: Path, *, repo=".", prefix=""):
-    listing = _git(["ls-remote", "--exit-code", "--heads", remote, branch], repo)
-    if listing.returncode == 2:  # git: "no matching refs" => the branch is absent, nothing else
-        return {"status": "missing"}
+    full = f"refs/heads/{branch}"
+    listing = _git(["ls-remote", "--heads", remote, full], repo)
     if listing.returncode:
         raise SnapshotError(classify_remote_error(listing.stderr.decode("utf-8", "ignore")))
+    # ls-remote matches patterns by suffix (refs/heads/backup/gold-snapshot would match):
+    # only the exact qualified ref counts as present
+    names = {
+        line.partition("\t")[2].strip()
+        for line in listing.stdout.decode("utf-8", "replace").splitlines()
+    }
+    if full not in names:
+        return {"status": "missing"}
     ref = f"refs/remotes/gold-stage/{branch}"
-    fetched = _git(["fetch", "--no-tags", "--depth=1", remote, f"+refs/heads/{branch}:{ref}"], repo)
+    fetched = _git(["fetch", "--no-tags", "--depth=1", remote, f"+{full}:{ref}"], repo)
     if fetched.returncode:
         raise SnapshotError(classify_remote_error(fetched.stderr.decode("utf-8", "ignore")))
     return stage(ref, out, repo=repo, prefix=prefix)

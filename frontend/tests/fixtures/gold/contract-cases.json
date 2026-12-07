@@ -1,0 +1,240 @@
+{
+ "_note": "Shared by tests/test_gold_snapshot_hardening.py and frontend/tests/gold-snapshot.test.mjs: each case sets `path` to `value` in observed.json, recomputes a canonical checksum, and both verifiers must reject it.",
+ "cases": [
+  {
+   "name": "impossible calendar date in instant",
+   "path": [
+    "generated_at"
+   ],
+   "value": "2026-02-30T12:53:00Z"
+  },
+  {
+   "name": "hour 24",
+   "path": [
+    "generated_at"
+   ],
+   "value": "2026-12-03T24:00:00Z"
+  },
+  {
+   "name": "offset hours out of range",
+   "path": [
+    "generated_at"
+   ],
+   "value": "2026-12-03T12:53:00+25:00"
+  },
+  {
+   "name": "offset minutes out of range",
+   "path": [
+    "generated_at"
+   ],
+   "value": "2026-12-03T12:53:00+05:60"
+  },
+  {
+   "name": "space separator",
+   "path": [
+    "generated_at"
+   ],
+   "value": "2026-12-03 12:53:00Z"
+  },
+  {
+   "name": "lowercase designators",
+   "path": [
+    "generated_at"
+   ],
+   "value": "2026-12-03t12:53:00z"
+  },
+  {
+   "name": "offset without colon",
+   "path": [
+    "generated_at"
+   ],
+   "value": "2026-12-03T12:53:00+0100"
+  },
+  {
+   "name": "seven fractional digits",
+   "path": [
+    "generated_at"
+   ],
+   "value": "2026-12-03T12:53:00.1234567Z"
+  },
+  {
+   "name": "instant without offset",
+   "path": [
+    "generated_at"
+   ],
+   "value": "2026-12-03T12:53:00"
+  },
+  {
+   "name": "instant as epoch number",
+   "path": [
+    "generated_at"
+   ],
+   "value": 1733230380
+  },
+  {
+   "name": "temporal_source impossible date",
+   "path": [
+    "temporal_source",
+    "period_from"
+   ],
+   "value": "2026-02-30"
+  },
+  {
+   "name": "temporal_source date as number",
+   "path": [
+    "temporal_source",
+    "period_from"
+   ],
+   "value": 20261120
+  },
+  {
+   "name": "temporal_source date with time",
+   "path": [
+    "temporal_source",
+    "period_from"
+   ],
+   "value": "2026-11-20T00:00:00"
+  },
+  {
+   "name": "temporal view impossible period",
+   "path": [
+    "views",
+    "temporal",
+    "period_to"
+   ],
+   "value": "2026-02-30"
+  },
+  {
+   "name": "view clock impossible date",
+   "path": [
+    "views",
+    "routes",
+    "query_generated_at"
+   ],
+   "value": "2026-02-30T12:53:00Z"
+  },
+  {
+   "name": "item feed impossible date",
+   "path": [
+    "views",
+    "routes",
+    "items",
+    0,
+    "first_feed"
+   ],
+   "value": "2026-02-30T00:00:00Z"
+  },
+  {
+   "name": "item feed bad offset",
+   "path": [
+    "views",
+    "routes",
+    "items",
+    0,
+    "last_feed"
+   ],
+   "value": "2026-12-03T12:29:37+24:00"
+  },
+  {
+   "name": "item service_date impossible",
+   "path": [
+    "views",
+    "routes",
+    "items",
+    0,
+    "service_date"
+   ],
+   "value": "2026-02-30"
+  },
+  {
+   "name": "item weekday out of range",
+   "path": [
+    "views",
+    "routes",
+    "items",
+    0,
+    "weekday"
+   ],
+   "value": 8
+  },
+  {
+   "name": "item hour out of range",
+   "path": [
+    "views",
+    "routes",
+    "items",
+    0,
+    "hour"
+   ],
+   "value": 24
+  },
+  {
+   "name": "item hour as string",
+   "path": [
+    "views",
+    "routes",
+    "items",
+    0,
+    "hour"
+   ],
+   "value": "1"
+  },
+  {
+   "name": "item weekday not integer",
+   "path": [
+    "views",
+    "routes",
+    "items",
+    0,
+    "weekday"
+   ],
+   "value": 1.5
+  },
+  {
+   "name": "bucket count as string",
+   "path": [
+    "views",
+    "temporal",
+    "daily",
+    0,
+    "total"
+   ],
+   "value": "5"
+  },
+  {
+   "name": "run id zero",
+   "path": [
+    "producer_job_run_id"
+   ],
+   "value": "0"
+  },
+  {
+   "name": "run id zeros",
+   "path": [
+    "producer_job_run_id"
+   ],
+   "value": "000"
+  },
+  {
+   "name": "run id negative",
+   "path": [
+    "producer_job_run_id"
+   ],
+   "value": "-1"
+  },
+  {
+   "name": "run id too long",
+   "path": [
+    "producer_job_run_id"
+   ],
+   "value": "111111111111111111111"
+  },
+  {
+   "name": "run id as number",
+   "path": [
+    "producer_job_run_id"
+   ],
+   "value": 7
+  }
+ ]
+}

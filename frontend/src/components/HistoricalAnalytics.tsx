@@ -9,7 +9,22 @@ const rate = (p: number | null) => p === null ? '—' : `${(p * 100).toFixed(1)}
 const LIVE_SOURCE = (import.meta as any).env?.VITE_GOLD_SOURCE !== 'snapshot';
 const STATUS_TEXT: Record<SnapshotStatus, [string, string]> = {
     FRESH: ['AGGIORNATO', 'UP TO DATE'], DELAYED: ['IN RITARDO', 'DELAYED'], OBSOLETE: ['OBSOLETO', 'OBSOLETE'],
+    UNVERIFIABLE: ['FRESCHEZZA NON VERIFICABILE', 'FRESHNESS NOT VERIFIABLE'],
 };
+const ISSUE_TEXT: Record<string, [string, string]> = {
+    CLOCK_SKEW: ['L’orologio di questo dispositivo e le date dello snapshot differiscono di oltre 5 minuti: la freschezza non può essere verificata. Le date effettive sono riportate sotto.', 'This device clock and the snapshot dates differ by more than 5 minutes: freshness cannot be verified. The effective dates are shown below.'],
+    INVALID_TIME: ['Data non interpretabile: la freschezza non può essere verificata.', 'Unreadable date: freshness cannot be verified.'],
+};
+/** Keeps a malformed view from unmounting the page: the section shows an error instead. */
+class ViewBoundary extends React.Component<{ language: Language; children: React.ReactNode }, { failed: boolean }> {
+    state = { failed: false };
+    static getDerivedStateFromError() { return { failed: true }; }
+    render() {
+        if (!this.state.failed) return this.props.children;
+        const it = this.props.language === 'it';
+        return <p role="alert" data-error-code="GOLD_VIEW_RENDER" className="text-sm mt-3">{it ? 'Vista Gold non visualizzabile. Le altre sezioni restano utilizzabili. Nessun dato sostitutivo generato.' : 'Gold view cannot be displayed. Other sections remain usable. No replacement data generated.'}</p>;
+    }
+}
 const ERROR_TEXT: Record<string, [string, string]> = {
     GOLD_SNAPSHOT_MISSING: ['Snapshot Gold non ancora pubblicato. Nessun dato sostitutivo generato.', 'Gold snapshot not published yet. No replacement data generated.'],
     GOLD_SNAPSHOT_INVALID: ['Snapshot Gold non valido o corrotto: scartato. Nessun dato sostitutivo generato.', 'Gold snapshot invalid or corrupted: discarded. No replacement data generated.'],
@@ -24,10 +39,11 @@ export function SnapshotStatusBanner({ loaded, language, now }: {
 }) {
     // Status is recomputed from the watermark against the current clock, so a page left open
     // moves from AGGIORNATO to IN RITARDO / OBSOLETO without a reload.
-    const it = language === 'it', s = loaded.snapshot, live = now === undefined ? loaded : { ...loaded, ...snapshotStatus(s.source_watermark, now) };
+    const it = language === 'it', s = loaded.snapshot, live = now === undefined ? loaded : { ...loaded, ...snapshotStatus(s.source_watermark, now, s.refreshed_at) };
     const text = STATUS_TEXT[live.status][it ? 0 : 1];
-    return <div role="status" data-snapshot-status={live.status} className="text-xs border rounded-lg p-3 my-3">
+    return <div role="status" data-snapshot-status={live.status} data-freshness-issue={live.issue} className="text-xs border rounded-lg p-3 my-3">
     <p className="font-bold">{it ? 'Stato snapshot' : 'Snapshot status'}: {text}</p>
+    {live.issue && <p>{ISSUE_TEXT[live.issue][it ? 0 : 1]}</p>}
     <p>{it ? 'Dati Gold aggiornati al feed' : 'Gold data as of feed'}: {time(s.source_watermark, language)} · {it ? 'Pubblicazione Gold' : 'Gold publication'}: {time(s.refreshed_at, language)} · {it ? 'Snapshot generato' : 'Snapshot generated'}: {time(s.generated_at, language)}</p>
     <p className="break-all text-gray-600">refresh {s.refresh_id} · job run {s.producer_job_run_id} · {it ? 'checksum' : 'checksum'} {loaded.checksum.slice(0, 16)}… · {it ? 'Soglie 6 h / 24 h valide solo per gli aggregati storici, non per lo scoring operativo.' : '6 h / 24 h thresholds apply to historical aggregates only, not to operational scoring.'}</p>
   </div>;
@@ -36,18 +52,18 @@ export function ObservedAnalyticsContent({ data, language }: {
     data: ObservedAnalytics;
     language: Language;
 }) {
-    const it = language === 'it';
+    const it = language === 'it', first = data.items[0];
     const plot = (title: string, buckets: CountBucket[]) => <div className="border rounded-lg p-3 min-w-0"><h4 className="font-bold text-sm mb-2">{title}</h4><div className="max-h-64 overflow-auto space-y-1">{buckets.map(b => <div key={b.key} className="text-xs grid grid-cols-[6rem_1fr_6rem] gap-2 items-center"><span>{b.key}</span><div className="h-3 bg-gray-100 rounded"><div className="h-3 bg-[#8E001C] rounded" style={{ width: `${(b.major_rate ?? 0) * 100}%` }}/></div><span>{rate(b.major_rate)} · {b.major}/{b.known}</span></div>)}</div></div>;
     return <>
     <p className="text-xs text-gray-600">{it ? 'Gold Databricks · ritardi osservati alla fermata corrente · osservazioni trip × fermata × snapshot, non passeggeri o passaggi unici.' : 'Databricks Gold · observed delay at the current stop · trip × stop × snapshot observations, not passengers or unique visits.'}</p>
     <p className="text-xs mt-2">{it ? 'Feed sorgente' : 'Source feed'}: {time(data.source_watermark, language)} · {it ? 'Pubblicazione Gold' : 'Gold publication'}: {time(data.refreshed_at, language)} · Europe/Rome</p>
-    {data.items.length === 0 && data.daily.length === 0 ? <p role="status" className="py-4">{it ? 'Nessun aggregato disponibile per questa selezione.' : 'No aggregates available for this selection.'}</p> : data.view === 'overview' ? <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 my-4">{[
-                [it ? 'Osservazioni storiche' : 'Historical observations', data.items[0].total.toLocaleString(it ? 'it-IT' : 'en-GB')],
-                [it ? 'Ritardi osservati ≥5 min' : 'Observed delays ≥5 min', rate(data.items[0].major_rate)],
-                [it ? 'Mediana osservata' : 'Observed median', observedDelay(data.items[0].median_seconds, language)],
-                [it ? 'P90 osservato' : 'Observed P90', observedDelay(data.items[0].p90_seconds, language)],
-            ].map(([label, value]) => <div key={label} className="rounded-lg border p-3"><h4 className="text-xs text-gray-600">{label}</h4><p className="text-xl font-bold mt-1">{value}</p></div>)}</div> : null}
-    {data.view === 'overview' && data.items[0] && <p className="text-sm my-3">{it ? 'Copertura' : 'Coverage'}: {time(data.items[0].first_feed, language)} → {time(data.items[0].last_feed, language)} · {it ? 'Ritardo noto' : 'Known delay'} {data.items[0].known.toLocaleString()} · {it ? 'Mancanti' : 'Missing'} {data.items[0].missing.toLocaleString()} · {it ? 'Quota ≥5 min:' : 'Share ≥5 min:'} {data.items[0].major}/{data.items[0].known}</p>}
+    {data.items.length === 0 && data.daily.length === 0 ? <p role="status" className="py-4">{it ? 'Nessun aggregato disponibile per questa selezione.' : 'No aggregates available for this selection.'}</p> : data.view === 'overview' ? (first ? <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 my-4">{[
+                [it ? 'Osservazioni storiche' : 'Historical observations', first.total.toLocaleString(it ? 'it-IT' : 'en-GB')],
+                [it ? 'Ritardi osservati ≥5 min' : 'Observed delays ≥5 min', rate(first.major_rate)],
+                [it ? 'Mediana osservata' : 'Observed median', observedDelay(first.median_seconds, language)],
+                [it ? 'P90 osservato' : 'Observed P90', observedDelay(first.p90_seconds, language)],
+            ].map(([label, value]) => <div key={label} className="rounded-lg border p-3"><h4 className="text-xs text-gray-600">{label}</h4><p className="text-xl font-bold mt-1">{value}</p></div>)}</div> : <p role="status" className="py-4">{it ? 'Nessun aggregato disponibile per questa selezione.' : 'No aggregates available for this selection.'}</p>) : null}
+    {data.view === 'overview' && first && <p className="text-sm my-3">{it ? 'Copertura' : 'Coverage'}: {time(first.first_feed, language)} → {time(first.last_feed, language)} · {it ? 'Ritardo noto' : 'Known delay'} {first.known.toLocaleString()} · {it ? 'Mancanti' : 'Missing'} {first.missing.toLocaleString()} · {it ? 'Quota ≥5 min:' : 'Share ≥5 min:'} {first.major}/{first.known}</p>}
     {(data.view === 'routes' || data.view === 'stops') && <div className="overflow-x-auto mt-4"><p className="text-xs">{it ? 'Primi 20 sull’intera copertura. Minimo ritardi noti: linee 1.000, fermate 500. Nessun filtro temporale.' : 'Top 20 over the full coverage. Minimum known delays: routes 1,000, stops 500. No period filter.'}</p><table className="w-full text-xs mt-2"><caption className="sr-only">{it ? 'Classifica dei ritardi osservati' : 'Observed delay ranking'}</caption><thead><tr>{[it ? 'Linea / fermata' : 'Route / stop', it ? 'Osservazioni' : 'Observations', it ? '≥5 min / noti' : '≥5 min / known', it ? 'Quota' : 'Share', it ? 'Mediana' : 'Median', 'P90'].map(h => <th key={h} className="text-left p-2">{h}</th>)}</tr></thead><tbody>{data.items.map(r => <tr key={r.key} className="border-t"><td className="p-2">{r.name ?? r.key} <span className="text-gray-500">({r.key})</span></td><td>{r.total.toLocaleString()}</td><td>{r.major}/{r.known}</td><td>{rate(r.major_rate)}</td><td>{observedDelay(r.median_seconds, language)}</td><td>{observedDelay(r.p90_seconds, language)}</td></tr>)}</tbody></table></div>}
     {data.view === 'temporal' && <div className="mt-4"><p className="text-xs mb-3">{it ? 'Periodo per data di servizio' : 'Service-date period'}: {data.period_from} → {data.period_to}. {it ? 'Quote sui soli ritardi noti; ore locali Europe/Rome (le ore ripetute nel cambio DST sono aggregate).' : 'Shares over known delays only; local Europe/Rome hours (repeated DST hours are combined).'}</p><div className="grid grid-cols-1 lg:grid-cols-2 gap-3">{plot(it ? 'Andamento per giorno di servizio' : 'Trend by service date', data.daily)}{plot(it ? 'Profilo per ora locale' : 'Local hour profile', data.hourly)}</div><h4 className="font-bold text-sm mt-4">{it ? 'Giorno della settimana × ora del feed' : 'Feed weekday × hour'}</h4><div className="overflow-x-auto"><table className="text-[10px] min-w-[660px] w-full"><caption className="sr-only">{it ? 'Quota dei ritardi osservati ≥5 minuti' : 'Observed delays ≥5 minutes share'}</caption><thead><tr><th>{it ? 'Giorno' : 'Day'}</th>{Array.from({ length: 24 }, (_, h) => <th key={h}>{h}</th>)}</tr></thead><tbody>{Array.from({ length: 7 }, (_, i) => <tr key={i}><th>{(it ? ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'] : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'])[i]}</th>{Array.from({ length: 24 }, (_, h) => { const b = data.heatmap.find(v => v.key === `${i + 1}-${String(h).padStart(2, '0')}`); return <td key={h} className="p-1 border border-white text-center" style={{ backgroundColor: b?.major_rate == null ? '#F3F4F6' : `rgba(142,0,28,${.1 + b.major_rate * .6})` }} title={b ? `${b.major}/${b.known}` : it ? 'Non disponibile' : 'Unavailable'}>{b ? rate(b.major_rate) : '—'}</td>; })}</tr>)}</tbody></table></div></div>}
     <details className="text-xs text-gray-600 mt-4"><summary>{it ? 'Fonte, versione e definizioni' : 'Source, version and definitions'}</summary><p className="break-all">Release {data.release_id} · {data.source_table} v{data.source_version} · staging v{data.scoring_version} · {JSON.stringify(data.gold_versions)}</p><p>{it ? 'Ritardo importante ≥300s; anticipo <−60s; puntualità [−60,180); moderato [180,300). Le percentuali escludono NULL; mediana e P90 sono originali Gold, mai medie di percentili. Nessuna probabilità ML.' : 'Major delay ≥300s; early <−60s; on-time [−60,180); moderate [180,300). Percentages exclude NULL; median and P90 are original Gold values, never averaged percentiles. No ML probability.'}</p></details>
@@ -105,6 +121,6 @@ export function HistoricalAnalytics({ language }: {
     {state === 'loading' && <p role="status" className="text-sm mt-3">{it ? 'Caricamento aggregati…' : 'Loading aggregates…'}</p>}
     {state === 'error' && <p role="alert" data-error-code={errorCode} className="text-sm mt-3">{ERROR_TEXT[errorCode][it ? 0 : 1]} <span className="text-gray-500">[{errorCode}]</span> {it ? 'Le altre sezioni restano utilizzabili.' : 'Other sections remain usable.'}</p>}
     {!LIVE_SOURCE && loaded && state !== 'loading' && <SnapshotStatusBanner loaded={loaded} language={language} now={now}/>}
-    {data && <ObservedAnalyticsContent data={data} language={language}/>}
+    {data && <ViewBoundary key={`${data.view}:${data.release_id}`} language={language}><ObservedAnalyticsContent data={data} language={language}/></ViewBoundary>}
   </section>;
 }

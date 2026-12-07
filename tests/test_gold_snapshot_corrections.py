@@ -16,6 +16,7 @@ from scripts import rollback_gold_snapshot as rollbacker
 from scripts import stage_gold_snapshot as stager
 from tests.test_gold_snapshot import (  # noqa: F401 (repo is a pytest fixture)
     FIXED_NOW,
+    PUBLISH_NOW,
     REFRESH,
     REFRESHED,
     WATERMARK,
@@ -52,7 +53,7 @@ def refresh_on_branch(remote, prefix=""):
 
 def test_duplicate_with_different_execution_time_reports_the_branch_checksum(repo):  # noqa: F811
     work, remote = repo
-    first = publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    first = publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     served = hashlib.sha256(read(remote, "observed.json")).hexdigest()
     assert first["sha256"] == served
     # same payload, later execution: a new snapshot would carry another generated_at
@@ -60,7 +61,7 @@ def test_duplicate_with_different_execution_time_reports_the_branch_checksum(rep
     again = publisher.publish(
         encoded(make_payload()),
         repo=str(work),
-        now=FIXED_NOW + timedelta(hours=1),
+        now=PUBLISH_NOW + timedelta(hours=1),
         pages_probe=lambda: f"{served}  observed.json\n",
     )
     assert again["status"] == "unchanged" and again["sha256"] == served
@@ -76,14 +77,14 @@ def test_duplicate_with_different_execution_time_reports_the_branch_checksum(rep
                 }
             ),
             encoded(make_payload())["GOLD_PAYLOAD_SHA256"],
-            now=FIXED_NOW + timedelta(hours=2),
+            now=PUBLISH_NOW + timedelta(hours=2),
         )
     )[1]
     assert fresh != served  # the rebuilt snapshot differs only by generated_at
     stale = publisher.publish(
         encoded(make_payload()),
         repo=str(work),
-        now=FIXED_NOW + timedelta(hours=2),
+        now=PUBLISH_NOW + timedelta(hours=2),
         pages_probe=lambda: f"{fresh}  observed.json\n",
     )
     assert stale["deploy_needed"] is True and stale["sha256"] == served
@@ -92,16 +93,16 @@ def test_duplicate_with_different_execution_time_reports_the_branch_checksum(rep
 
 def test_rerun_with_another_job_run_id_is_still_the_same_release(repo):  # noqa: F811
     work, _ = repo
-    publisher.publish(encoded(make_payload(run_id="111")), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(make_payload(run_id="111")), repo=str(work), now=PUBLISH_NOW)
     again = publisher.publish(
-        encoded(make_payload(run_id="222")), repo=str(work), now=FIXED_NOW + timedelta(hours=1)
+        encoded(make_payload(run_id="222")), repo=str(work), now=PUBLISH_NOW + timedelta(hours=1)
     )
     assert again["status"] == "unchanged"
 
 
 def test_same_refresh_id_with_different_data_or_provenance_is_a_conflict(repo):  # noqa: F811
     work, remote = repo
-    publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     tip = head(remote)
     other_data = make_payload()
     other_data["tables"]["routes"]["rows"][0][2] += 1
@@ -109,7 +110,7 @@ def test_same_refresh_id_with_different_data_or_provenance_is_a_conflict(repo): 
     other_provenance = make_payload(watermark=WATERMARK - timedelta(hours=1))
     for payload in (other_data, other_provenance):
         with pytest.raises(SnapshotError) as error:
-            publisher.publish(encoded(payload), repo=str(work), now=FIXED_NOW)
+            publisher.publish(encoded(payload), repo=str(work), now=PUBLISH_NOW)
         assert error.value.code == "REFRESH_ID_CONFLICT"
     assert head(remote) == tip
 
@@ -130,23 +131,41 @@ def tamper(remote, tmp_path, name="observed.json", content=None, delete=False):
 
 def test_corrupt_current_snapshot_cannot_cause_a_temporal_regression(repo, tmp_path):  # noqa: F811
     work, remote = repo
-    publisher.publish(encoded(later(6)), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(later(6)), repo=str(work), now=PUBLISH_NOW)
     tamper(remote, tmp_path, content="corrupt")
-    older = publisher.publish(encoded(later(3)), repo=str(work), now=FIXED_NOW)
+    older = publisher.publish(encoded(later(3)), repo=str(work), now=PUBLISH_NOW)
     assert older["status"] == "rejected_out_of_order" and older["warning"] == "CURRENT_INVALID"
     assert older["branch_state"] == "invalid"
-    newer = publisher.publish(encoded(later(9)), repo=str(work), now=FIXED_NOW)
+    newer = publisher.publish(encoded(later(9)), repo=str(work), now=PUBLISH_NOW)
     assert newer["status"] == "published" and newer["warning"] == "CURRENT_INVALID"
-    # the same refresh as the corrupt one is a legitimate repair
     assert refresh_on_branch(remote) == later(9)["manifest"]["refresh_id"]
+
+
+def test_same_refresh_id_repairs_a_corrupt_current_snapshot(repo, tmp_path):  # noqa: F811
+    # really the SAME refresh_id as the corrupt snapshot (the floor recorded with it)
+    work, remote = repo
+    publisher.publish(encoded(later(6)), repo=str(work), now=PUBLISH_NOW)
+    tamper(remote, tmp_path, content="corrupt")
+    repair = publisher.publish(encoded(later(6)), repo=str(work), now=PUBLISH_NOW)
+    assert repair["status"] == "published" and repair["warning"] == "CURRENT_INVALID"
+    assert refresh_on_branch(remote) == later(6)["manifest"]["refresh_id"]
+    # same refresh_id with a regressive ordering identity is a conflict, never a repair
+    (tmp_path / "again").mkdir()
+    tamper(remote, tmp_path / "again", content="corrupt")
+    regressive = later(6)
+    regressive["manifest"]["refresh_timestamp"] -= 60
+    before = head(remote)
+    with pytest.raises(SnapshotError) as error:
+        publisher.publish(encoded(regressive), repo=str(work), now=PUBLISH_NOW)
+    assert error.value.code == "REFRESH_ID_CONFLICT" and head(remote) == before
 
 
 def test_incomplete_branch_is_distinguished_from_an_absent_one(repo, tmp_path):  # noqa: F811
     work, remote = repo
-    absent = publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    absent = publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     assert absent["branch_state"] == "absent"
     tamper(remote, tmp_path, name="observed.json.sha256", delete=True)
-    incomplete = publisher.publish(encoded(later(3)), repo=str(work), now=FIXED_NOW)
+    incomplete = publisher.publish(encoded(later(3)), repo=str(work), now=PUBLISH_NOW)
     assert incomplete["branch_state"] == "incomplete"
     assert incomplete["status"] == "published" and incomplete["warning"] == "CURRENT_INCOMPLETE"
 
@@ -175,28 +194,28 @@ def test_corrupt_snapshot_without_a_usable_floor_stops_and_leaves_the_branch_alo
     meta_change,
 ):
     work, remote = repo
-    publisher.publish(encoded(later(6)), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(later(6)), repo=str(work), now=PUBLISH_NOW)
     tamper(remote, tmp_path, content="corrupt")
     tamper(remote, tmp_path, name="PUBLICATION.json", **meta_change)
     before = branch_commit(remote)
     for payload in (later(3), later(9)):  # neither older nor newer may be published blindly
         with pytest.raises(SnapshotError) as error:
-            publisher.publish(encoded(payload), repo=str(work), now=FIXED_NOW)
+            publisher.publish(encoded(payload), repo=str(work), now=PUBLISH_NOW)
         assert error.value.code == "ORDERING_FLOOR_UNAVAILABLE"
     assert branch_commit(remote) == before
 
 
 def test_first_publication_is_unaffected_when_the_branch_is_positively_absent(repo):  # noqa: F811
     work, remote = repo
-    result = publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    result = publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     assert result["branch_state"] == "absent" and result["status"] == "published"
 
 
 def test_recovery_proceeds_when_the_floor_is_available(repo, tmp_path):  # noqa: F811
     work, remote = repo
-    publisher.publish(encoded(later(6)), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(later(6)), repo=str(work), now=PUBLISH_NOW)
     tamper(remote, tmp_path, content="corrupt")  # PUBLICATION.json still carries the floor
-    result = publisher.publish(encoded(later(9)), repo=str(work), now=FIXED_NOW)
+    result = publisher.publish(encoded(later(9)), repo=str(work), now=PUBLISH_NOW)
     assert result["status"] == "published" and result["branch_state"] == "invalid"
     assert refresh_on_branch(remote) == later(9)["manifest"]["refresh_id"]
 
@@ -206,7 +225,7 @@ def test_unreachable_remote_is_an_error_not_an_absent_branch(tmp_path):
     run("init", "-q", str(work), cwd=tmp_path)
     run("remote", "add", "origin", str(tmp_path / "does-not-exist.git"), cwd=work)
     with pytest.raises(SnapshotError) as error:
-        publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+        publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     assert error.value.code == "REMOTE_UNAVAILABLE"
 
 
@@ -241,7 +260,7 @@ def test_stage_fails_closed_on_every_non_absent_condition(repo, tmp_path):  # no
     with pytest.raises(SnapshotError) as error:
         stager.fetch_and_stage(str(tmp_path / "nowhere.git"), "gold-snapshot", out, repo=str(work))
     assert error.value.code in {"REMOTE_ERROR", "ACCESS_ERROR", "NETWORK_ERROR", "GITHUB_ERROR"}
-    publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     ok = stager.fetch_and_stage(url, "gold-snapshot", out, repo=str(work))
     assert ok["status"] == "staged" and (out / "observed.json").exists()
     # branch exists but a required file is missing => invalid (build fails), not "missing"
@@ -257,7 +276,7 @@ def test_stage_cli_exit_codes_drive_the_build(repo, tmp_path, monkeypatch):  # n
     base = ["x", "--out", str(tmp_path / "s")]
     assert stager.main([*base, "--remote", str(remote)]) == 0  # absent => ship nothing
     assert stager.main([*base, "--remote", str(tmp_path / "nowhere.git")]) == 2
-    publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     assert stager.main([*base, "--remote", str(remote)]) == 0
 
 
@@ -267,9 +286,11 @@ def test_stage_cli_exit_codes_drive_the_build(repo, tmp_path, monkeypatch):  # n
 def test_previous_snapshot_is_kept_and_survives_compaction(repo, tmp_path):  # noqa: F811
     work, remote = repo
     for hours in (0, 3):
-        publisher.publish(encoded(later(hours)), repo=str(work), now=FIXED_NOW)
+        publisher.publish(encoded(later(hours)), repo=str(work), now=PUBLISH_NOW)
     assert refresh_on_branch(remote, "previous/") == later(0)["manifest"]["refresh_id"]
-    result = publisher.publish(encoded(later(6)), repo=str(work), max_publications=2, now=FIXED_NOW)
+    result = publisher.publish(
+        encoded(later(6)), repo=str(work), max_publications=2, now=PUBLISH_NOW
+    )
     assert result["compacted"] is True and result["has_previous"] is True
     assert run("rev-list", "--count", "refs/heads/gold-snapshot", cwd=remote).stdout.strip() == "1"
     assert refresh_on_branch(remote) == later(6)["manifest"]["refresh_id"]
@@ -284,8 +305,8 @@ def test_previous_snapshot_is_kept_and_survives_compaction(repo, tmp_path):  # n
 
 def test_rollback_promotes_the_verified_previous_snapshot_only(repo, tmp_path):  # noqa: F811
     work, remote = repo
-    publisher.publish(encoded(later(0)), repo=str(work), now=FIXED_NOW)
-    publisher.publish(encoded(later(3)), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(later(0)), repo=str(work), now=PUBLISH_NOW)
+    publisher.publish(encoded(later(3)), repo=str(work), now=PUBLISH_NOW)
     result = rollbacker.rollback(repo=str(work))
     assert result["status"] == "rolled_back"
     assert refresh_on_branch(remote) == later(0)["manifest"]["refresh_id"]
@@ -303,14 +324,15 @@ def test_rollback_promotes_the_verified_previous_snapshot_only(repo, tmp_path): 
     )
     # publishing resumes normally with a newer release
     assert (
-        publisher.publish(encoded(later(6)), repo=str(work), now=FIXED_NOW)["status"] == "published"
+        publisher.publish(encoded(later(6)), repo=str(work), now=PUBLISH_NOW)["status"]
+        == "published"
     )
 
 
 def test_rollback_refuses_a_corrupt_previous_snapshot(repo, tmp_path):  # noqa: F811
     work, remote = repo
-    publisher.publish(encoded(later(0)), repo=str(work), now=FIXED_NOW)
-    publisher.publish(encoded(later(3)), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(later(0)), repo=str(work), now=PUBLISH_NOW)
+    publisher.publish(encoded(later(3)), repo=str(work), now=PUBLISH_NOW)
     tamper(remote, tmp_path, name="previous/observed.json", content="corrupt")
     with pytest.raises(SnapshotError) as error:
         rollbacker.rollback(repo=str(work))
@@ -438,7 +460,7 @@ def test_notebook_flags_warning_and_critical_but_still_sends_and_blocks_over_bud
 def test_publisher_reports_capacity_and_emits_an_annotation(repo, monkeypatch, capsys):  # noqa: F811
     work, _ = repo
     payload, chars = _payload_with_chars(45_000, 53_999)
-    result = publisher.publish(encoded(payload), repo=str(work), now=FIXED_NOW)
+    result = publisher.publish(encoded(payload), repo=str(work), now=PUBLISH_NOW)
     env_chars = sum(
         len(k) + len(v) for k, v in gs.encode_payload(payload, "90339994387009").items()
     )

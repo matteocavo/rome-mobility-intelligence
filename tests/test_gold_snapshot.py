@@ -30,6 +30,9 @@ REFRESH = "3d9edaf0-69d4-4316-86f3-e759fde9af25"
 WATERMARK = datetime(2026, 12, 3, 12, 29, 37, tzinfo=timezone.utc)
 REFRESHED = datetime(2026, 12, 3, 12, 51, 57, tzinfo=timezone.utc)
 FIXED_NOW = datetime(2026, 12, 3, 12, 53, 0, tzinfo=timezone.utc)
+# Publisher clock for branch tests: after every synthetic release used below, because the
+# publisher refuses refreshes/watermarks later than its own UTC reference (FUTURE_TIMESTAMP).
+PUBLISH_NOW = FIXED_NOW + timedelta(days=1)
 FIXTURE = Path(__file__).resolve().parents[1] / "frontend" / "tests" / "fixtures" / "gold"
 METRIC = "reported_current_stop_arrival_delay_seconds"
 VERSIONS = {
@@ -308,8 +311,8 @@ def test_order_comparison_never_moves_backwards():
         )
     )[0]
     assert gs.compare_order(newer, None) == "NEWER" and gs.compare_order(old, old) == "SAME"
-    assert gs.compare_order(newer, old) == "NEWER" and gs.compare_order(old, newer) == "OLDER"
-    assert gs.compare_order(mixed, old) == "OLDER"
+    assert gs.compare_order(newer, old) == "NEWER" and gs.compare_order(old, newer) == "NOT_NEWER"
+    assert gs.compare_order(mixed, old) == "NOT_NEWER"
 
 
 # ---- publisher (real git, local bare remote) -------------------------------------------
@@ -343,7 +346,7 @@ def head(remote):
 
 def test_first_publication_creates_branch_with_verified_files(repo):
     work, remote = repo
-    result = publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    result = publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     assert result["status"] == "published" and result["sequence"] == 1
     assert "GOLD_PAYLOAD" not in json.dumps(result)
     tree = run("ls-tree", "--name-only", "refs/heads/gold-snapshot", cwd=remote).stdout.split()
@@ -359,22 +362,23 @@ def test_first_publication_creates_branch_with_verified_files(repo):
 
 def test_idempotent_and_out_of_order_publications_leave_branch_untouched(repo):
     work, remote = repo
-    publisher.publish(encoded(later(3)), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(later(3)), repo=str(work), now=PUBLISH_NOW)
     tip = head(remote)
     assert (
-        publisher.publish(encoded(later(3)), repo=str(work), now=FIXED_NOW)["status"] == "unchanged"
+        publisher.publish(encoded(later(3)), repo=str(work), now=PUBLISH_NOW)["status"]
+        == "unchanged"
     )
-    assert publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)["status"] == (
-        "rejected_out_of_order"
-    )
+    assert publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)[
+        "status"
+    ] == ("rejected_out_of_order")
     assert head(remote) == tip
 
 
 def test_newer_publication_fast_forwards_and_increments_sequence(repo):
     work, remote = repo
-    publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     first = head(remote)
-    result = publisher.publish(encoded(later(3)), repo=str(work), now=FIXED_NOW)
+    result = publisher.publish(encoded(later(3)), repo=str(work), now=PUBLISH_NOW)
     assert result["status"] == "published" and result["sequence"] == 2
     assert (
         run("merge-base", "--is-ancestor", first, head(remote), cwd=remote, check=False).returncode
@@ -384,7 +388,7 @@ def test_newer_publication_fast_forwards_and_increments_sequence(repo):
 
 def test_failed_push_keeps_previous_valid_snapshot(repo, monkeypatch):
     work, remote = repo
-    publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     tip = head(remote)
     original = publisher.git
 
@@ -395,13 +399,13 @@ def test_failed_push_keeps_previous_valid_snapshot(repo, monkeypatch):
 
     monkeypatch.setattr(publisher, "git", failing)
     with pytest.raises(SnapshotError) as error:
-        publisher.publish(encoded(later(3)), repo=str(work), now=FIXED_NOW)
+        publisher.publish(encoded(later(3)), repo=str(work), now=PUBLISH_NOW)
     assert error.value.code == "PUBLISH_CONFLICT" and head(remote) == tip
 
 
 def test_invalid_payloads_never_touch_the_branch(repo):
     work, remote = repo
-    publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     tip = head(remote)
     bad = make_payload(
         refresh_id="cccccccc-69d4-4316-86f3-e759fde9af25",
@@ -410,7 +414,7 @@ def test_invalid_payloads_never_touch_the_branch(repo):
         refreshed=REFRESHED + timedelta(hours=3),
     )
     with pytest.raises(SnapshotError) as error:
-        publisher.publish(encoded(bad), repo=str(work), now=FIXED_NOW)
+        publisher.publish(encoded(bad), repo=str(work), now=PUBLISH_NOW)
     assert error.value.code == "GATE_NOT_PASSED" and head(remote) == tip
     env = encoded(make_payload())
     for patch, code in [
@@ -418,7 +422,7 @@ def test_invalid_payloads_never_touch_the_branch(repo):
         ({"GOLD_SOURCE_RUN_ID": "42"}, "SOURCE_RUN_MISMATCH"),
     ]:
         with pytest.raises(SnapshotError) as error:
-            publisher.publish({**env, **patch}, repo=str(work), now=FIXED_NOW)
+            publisher.publish({**env, **patch}, repo=str(work), now=PUBLISH_NOW)
         assert error.value.code == code
     assert head(remote) == tip
 
@@ -426,7 +430,9 @@ def test_invalid_payloads_never_touch_the_branch(repo):
 def test_retention_compacts_history_but_keeps_the_latest_valid_snapshot(repo):
     work, remote = repo
     for hours in (0, 3, 6):
-        publisher.publish(encoded(later(hours)), repo=str(work), max_publications=2, now=FIXED_NOW)
+        publisher.publish(
+            encoded(later(hours)), repo=str(work), max_publications=2, now=PUBLISH_NOW
+        )
     count = run("rev-list", "--count", "refs/heads/gold-snapshot", cwd=remote).stdout.strip()
     assert count == "1"
     data = run("cat-file", "-p", f"refs/heads/gold-snapshot:{SNAPSHOT_FILE}", cwd=remote).stdout
@@ -435,25 +441,28 @@ def test_retention_compacts_history_but_keeps_the_latest_valid_snapshot(repo):
 
 def test_corrupt_current_branch_is_repaired_by_a_valid_newer_snapshot(repo):
     work, remote = repo
-    publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     clone = remote.parent / "tamper"
     run("clone", "-q", "-b", "gold-snapshot", str(remote), str(clone), cwd=remote.parent)
     (clone / SNAPSHOT_FILE).write_text("corrupt")
     run("-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qam", "x", cwd=clone)
     run("push", "-q", "origin", "gold-snapshot", cwd=clone)
-    result = publisher.publish(encoded(later(3)), repo=str(work), now=FIXED_NOW)
+    result = publisher.publish(encoded(later(3)), repo=str(work), now=PUBLISH_NOW)
     assert result["status"] == "published" and result["warning"].startswith("CURRENT_INVALID")
 
 
 def test_cli_returns_structured_error_without_leaking_inputs(monkeypatch, capsys):
     monkeypatch.setenv("GOLD_PAYLOAD", "not-base64!!")
     monkeypatch.setenv("GOLD_PAYLOAD_SHA256", "0" * 64)
-    monkeypatch.delenv("GOLD_SOURCE_RUN_ID", raising=False)
+    monkeypatch.setenv("GOLD_SOURCE_RUN_ID", "7")
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     assert publisher.main() == 2
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "failed" and out["error_code"] == "PAYLOAD_INVALID"
     assert "not-base64" not in json.dumps(out)
+    monkeypatch.delenv("GOLD_SOURCE_RUN_ID")  # mandatory provenance, checked first
+    assert publisher.main() == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "SOURCE_RUN_MISSING"
 
 
 # ---- Pages staging ---------------------------------------------------------------------
@@ -461,7 +470,7 @@ def test_cli_returns_structured_error_without_leaking_inputs(monkeypatch, capsys
 
 def test_stage_ships_only_verified_files_and_fails_closed_on_corruption(repo, tmp_path):
     work, remote = repo
-    publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     run("fetch", "-q", "origin", "gold-snapshot:refs/remotes/origin/gold-snapshot", cwd=work)
     out = tmp_path / "out"
     result = stager.stage("refs/remotes/origin/gold-snapshot", out, repo=str(work))
@@ -614,11 +623,11 @@ def test_snapshot_larger_than_the_browser_limit_is_refused_before_publication(mo
 
 def test_pages_recovery_after_branch_published_but_dispatch_failed(repo):
     work, remote = repo
-    first = publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    first = publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     assert first["status"] == "published" and first["deploy_needed"] is True
     digest = first["sha256"]
     again = lambda probe: publisher.publish(  # noqa: E731
-        encoded(make_payload()), repo=str(work), now=FIXED_NOW, pages_probe=probe
+        encoded(make_payload()), repo=str(work), now=PUBLISH_NOW, pages_probe=probe
     )
     # re-run after a failed dispatch: Pages still serves the old/no checksum => deploy again
     assert again(lambda: "0" * 64 + "  observed.json\n")["deploy_needed"] is True
@@ -636,8 +645,8 @@ def test_pages_recovery_after_branch_published_but_dispatch_failed(repo):
 
 def test_out_of_order_never_requests_a_deploy(repo):
     work, _ = repo
-    publisher.publish(encoded(later(3)), repo=str(work), now=FIXED_NOW)
-    result = publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(later(3)), repo=str(work), now=PUBLISH_NOW)
+    result = publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     assert result["status"] == "rejected_out_of_order" and result["deploy_needed"] is False
 
 
@@ -656,7 +665,7 @@ def test_cli_exposes_deploy_decision_to_the_workflow(repo, monkeypatch, tmp_path
 
 def test_stage_script_reports_status_for_the_ui_switch(repo, tmp_path, monkeypatch):
     work, _ = repo
-    publisher.publish(encoded(make_payload()), repo=str(work), now=FIXED_NOW)
+    publisher.publish(encoded(make_payload()), repo=str(work), now=PUBLISH_NOW)
     run("fetch", "-q", "origin", "gold-snapshot:refs/remotes/origin/gold-snapshot", cwd=work)
     out = tmp_path / "gh_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))

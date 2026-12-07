@@ -87,7 +87,16 @@ class Timer:
 def plain(value):
     """Spark values -> JSON-safe values with no information loss."""
     if isinstance(value, Decimal):
-        return int(value) if value == value.to_integral_value() else float(value)
+        if value.is_nan():
+            return None  # same policy as float NaN: kept as null, never turned into a number
+        if value.is_infinite():
+            raise SnapshotAbort("NON_FINITE_VALUE")
+        if value == value.to_integral_value():
+            return int(value)
+        converted = float(value)
+        if converted in (float("inf"), float("-inf")):
+            raise SnapshotAbort("NON_FINITE_VALUE")  # finite Decimal beyond float range
+        return converted
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, float):
