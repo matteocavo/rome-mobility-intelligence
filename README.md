@@ -23,6 +23,18 @@ calibrazione delle probabilità non dimostrata, nessun confronto equivalente con
 contiene la pipeline lakehouse e Data/ML; setup, sicurezza, evidenze operative e
 architettura dettagliati restano più sotto.
 
+## In evidenza sul portale nazionale dei dati aperti
+
+Rome Public Transport Reliability, il progetto collegato di Data Engineering e analisi storiche
+alla base di Rome Mobility Intelligence, è presente nella vetrina dei casi di riutilizzo degli
+open data di dati.gov.it, il portale nazionale dei dati aperti gestito dall'Agenzia per l'Italia
+Digitale (AgID).
+
+[Consulta la scheda ufficiale del progetto su dati.gov.it](https://www.dati.gov.it/node/542)
+
+Rome Mobility Intelligence è un progetto indipendente e distinto da Rome Public Transport
+Reliability, al quale si riferisce la pubblicazione su dati.gov.it.
+
 ## Stato operativo ed evidenze di infrastruttura
 
 **Orchestrazione OCI opzionale — Deployment preparato; provisioning non ancora eseguito.**
