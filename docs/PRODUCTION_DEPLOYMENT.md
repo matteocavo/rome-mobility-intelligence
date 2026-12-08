@@ -90,4 +90,6 @@ Configurazione effettiva del servizio Render:
 - **Auto-Deploy Off**: il merge su `main` non avvia deploy. Ogni deploy è manuale, richiede
   un'approvazione esplicita e dispone del rollback ai deploy precedenti.
 
-L'allineamento della revisione live alla revisione approvata fa parte della v1.0.2.
+La revisione live è stata allineata alla revisione approvata `9d81985` l'8 dicembre 2026 con un
+deploy manuale controllato riuscito: `/health` e `/ready` rispondono HTTP 200. La validazione
+operativa di #94 attende il prossimo Persist naturale.
