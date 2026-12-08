@@ -144,3 +144,12 @@ pubblico di trigger e nessun endpoint esistente viene modificato per chiamare n8
 Questo evita loop tra trigger e operazione. Nessuna Admin API o credenziale DB/Databricks
 in n8n. Google AI Studio/frontend futuro passa sempre da FastAPI autenticata/rate-limited.
 [Configurazione/import e smoke runtime pending](N8N_CLOUD_ORCHESTRATION.md).
+
+## Verifiche
+
+Comandi locali: `python -m compileall -q app scripts tests`, `pytest -q`, `ruff check .`,
+`python -m scripts.check_repository`, `git diff --check`. La CI GitHub Actions li esegue su push e
+PR per Python 3.11 e 3.12, senza credenziali Databricks. I test coprono contratto, SQL read-only e
+budget, preprocessing, purging, soglia, isolamento del TEST, endpoint e persistenza/ricaricamento
+in un nuovo processo. Mypy è rinviato: le verifiche usano ruff e test funzionali per evitare
+override rumorosi delle API pandas/sklearn; non viene dichiarata copertura statica completa.
