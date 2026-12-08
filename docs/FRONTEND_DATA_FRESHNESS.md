@@ -75,3 +75,18 @@ acquisition. Browser records expire at 24 hours from acquisition or source time;
 backend fallback is bounded by source age of 24 hours. The bundled LKG remains a
 labelled historical fallback under the pre-existing policy. No TTL changes LIVE,
 DELAYED, the 4h30 UI boundary or the two-hour persistence admission policy.
+
+## Last-known-good snapshot refresh
+
+The manual `refresh-snapshot.yml` workflow starts only from `main`, keeps the validated
+candidate while switching branches and updates the stable `snapshot-refresh` branch without
+force push. It reuses the open PR; a change limited to `capturedAt` does not create a commit. A
+conflict while merging `main` stops the process without publication. `quality.yml` and
+`frontend.yml` are started explicitly through `workflow_dispatch` on the PR branch before the
+human merge; `GITHUB_TOKEN` cannot bypass branch protection. The job token needs
+`contents: write`, `pull-requests: write` and `actions: write`; no PAT is required, but the
+Actions setting that allows PR creation must be enabled.
+
+Before treating the automation as verified, run a trial on GitHub: check the PR number across
+two runs, the SHA of the checks, `main` protection and the Pages deploy after an authorised
+merge. Local tests simulate Git/GitHub CLI and do not replace this remote check.

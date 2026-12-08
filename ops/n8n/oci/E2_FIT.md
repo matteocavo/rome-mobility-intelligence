@@ -47,3 +47,11 @@ Only the measurement JSON is printed to the job summary. Database, encryption
 key and workflow exports are never uploaded. Tail diagnostics on failure are
 limited to this synthetic environment and redact its random key. Ephemeral state is
 removed after the test. No repository artifact or production service is changed.
+
+## Recorded result
+
+The real-container run on GitHub Actions classified E2 Micro as **MARGINAL**: functional checks
+passed with no OOM or swap, but startup and restart under the CPU limit took about 213 and
+194 seconds, above the 120-second margin. A1 Flex on OCI Always Free remains the preferred
+target, currently blocked by host capacity. The test does not measure VM OS/Docker overhead or
+OCI burst behaviour, and the result does not authorise provisioning.

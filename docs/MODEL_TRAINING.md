@@ -85,3 +85,23 @@ manifest forniti fuori dal bundle. [Protocollo runtime](RUNTIME_SECURITY.md). La
 richiede --trusted-root e --expected-manifest-sha256. La cache di export richiede una pin
 export_manifest_sha256 nel piano fidato esterno alla directory cache. Non approvare a runtime
 una pin ricavata da un bundle/cache potenzialmente controllato da terzi.
+
+## Training Databricks
+
+```powershell
+python -m scripts.train_model --source databricks --plan data_exports/private-plan.json --output artifacts/model-v1
+```
+
+Richiede configurazione privata, versione training **12** esplicita, confini temporali congelati,
+budget e misure pilota di capacità ([accesso dati](DATA_ACCESS.md)). Nessun fallback a latest o
+allo storico v8. Il primo export e training reale sono stati completati su v12; artifact e dati
+restano locali, fuori Git.
+
+## Artifact reale locale
+
+Il bundle reale validato è presente solo sulla macchina di training: la configurazione `.env`
+locale punta alla copia protetta e include root e pin esterne, poi `python -m uvicorn app.main:app`
+avvia metadata e readiness. Il clone Git non include il modello; senza artifact configurato resta
+la modalità skeleton. Non rilanciare il training sullo stesso TEST per ottimizzarlo. Il training
+effettivo usa il commit `f9dbf187185a2c9426970b42f2dfa9748615f45d`; le modifiche documentali
+successive non riaddestrano il modello.
