@@ -1,6 +1,6 @@
 # Rome Mobility Intelligence
 
-[🇮🇹 Italiano](README.md) | 🇬🇧 English
+[🇮🇹 Italiano](README.md) | **🇬🇧 English**
 
 Rome Mobility Intelligence estimates the probability that a Rome public transport vehicle will
 reach **its next stop at least five minutes late**. It connects GTFS/GTFS-Realtime observations,
@@ -59,8 +59,8 @@ Planning lives in the repository's issues and milestones.
 **Completed**
 
 - M1 — Gold Snapshot Hardening: milestone closed (PRs #92 and #96).
-- Operational ID contract in Persist: PR #95 merged; operational validation is still
-  in progress (#94).
+- Operational ID contract in Persist: PR #95 merged but **not yet validated in
+  production** (#94).
 
 **In preparation for v1.0.2** (tracking: [#98](https://github.com/matteocavo/rome-mobility-intelligence/issues/98))
 
@@ -308,7 +308,7 @@ Runtime permissions and checks: [workload identity](docs/WORKLOAD_IDENTITY.md).
 An absolute artifact path under MODEL_ARTIFACT_ROOT and an external MODEL_ARTIFACT_MANIFEST_SHA256
 are required whenever a model is configured. The copy in artifacts/ is historical staging; the
 locally served copy lives outside OneDrive, on storage with restrictive ACLs. A clone includes
-neither the pin nor the model. Queries: 120 s deadline, at most 1 s queueing, a single SQL worker
+neither the pin nor the model. Queries: deadline 120 s, maximum queue wait 1 s, a single SQL worker
 per warehouse/process, session STATEMENT_TIMEOUT and server-side LIMIT. [Details and limits](docs/RUNTIME_SECURITY.md).
 
 ## Frontend dashboard

@@ -1,6 +1,6 @@
 # Rome Mobility Intelligence
 
-🇮🇹 Italiano | [🇬🇧 English](README_EN.md)
+**🇮🇹 Italiano** | [🇬🇧 English](README_EN.md)
 
 Rome Mobility Intelligence stima la probabilità che un mezzo del trasporto pubblico di Roma
 arrivi **con almeno cinque minuti di ritardo alla fermata successiva**. Collega osservazioni
@@ -60,8 +60,8 @@ La pianificazione è tracciata nelle issue e nelle milestone del repository.
 **Completato**
 
 - M1 — Gold Snapshot Hardening: milestone chiusa (PR #92 e #96).
-- Contratto degli ID operativi in Persist: PR #95 mergiata; la validazione operativa è
-  ancora in corso (#94).
+- Contratto degli ID operativi in Persist: PR #95 mergiata ma **non ancora validata in
+  produzione** (#94).
 
 **In preparazione per la v1.0.2** (tracking: [#98](https://github.com/matteocavo/rome-mobility-intelligence/issues/98))
 
@@ -310,7 +310,7 @@ Permessi runtime e verifiche: [workload identity](docs/WORKLOAD_IDENTITY.md).
 Artifact path assoluto sotto MODEL_ARTIFACT_ROOT e MODEL_ARTIFACT_MANIFEST_SHA256 esterna sono
 obbligatori se si configura un modello. La copia in artifacts/ resta staging storico; la copia
 servita locale è fuori da OneDrive, in storage con ACL restrittive. Un clone non include la pin
-né il modello. Query: deadline 120s, coda massima 1s, un solo worker SQL per warehouse/processo,
+né il modello. Query: deadline 120 s, coda massima 1 s, un solo worker SQL per warehouse/processo,
 STATEMENT_TIMEOUT di sessione e LIMIT server-side. [Dettagli e limiti](docs/RUNTIME_SECURITY.md).
 
 ## Dashboard frontend
