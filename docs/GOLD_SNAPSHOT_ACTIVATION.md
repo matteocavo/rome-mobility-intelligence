@@ -1,7 +1,7 @@
 # Gold snapshot — activation (M2) and rollback runbook (PREPARED, NOT EXECUTED)
 
 Current state: F1/F2 and the F3 preparation are merged to `main` (PR #78) and **inactive**; the
-M1 pre-activation hardening is in progress; **M2 activation is blocked** until every precondition
+M1 pre-activation hardening is complete (milestone closed, PRs #92 and #96); **M2 activation is blocked** until every precondition
 below holds. Every step needs its own explicit authorisation. Order matters; stop at the first
 error, no automatic rollback. Nothing here has been applied, and no step of this runbook is
 reported as done until it has actually been executed and verified.

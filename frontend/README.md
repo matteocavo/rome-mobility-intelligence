@@ -1,7 +1,7 @@
 # Frontend pubblico Rome Mobility Intelligence
 
 React 19 / Vite 6 / TypeScript. Italiano predefinito, inglese secondario.
-Interfaccia pubblica v1.0.0 su GitHub Pages, con backend Render Free.
+Interfaccia pubblica v1.0.1 su GitHub Pages, con backend Render Free.
 
 ## Comandi
 

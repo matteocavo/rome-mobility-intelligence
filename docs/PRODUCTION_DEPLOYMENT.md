@@ -74,3 +74,20 @@ Il catalogo e la geografia GTFS sono statici; le posizioni veicolo non sono espo
 La release conserva codice Apache-2.0 e artifact modello privato non distribuito.
 La verifica finale copre gli endpoint pubblici e le superfici IT/EN. Il target di costo
 ricorrente è 0 EUR, soggetto ai limiti dei piani Free e a cadenza best-effort.
+
+## Stato corrente (v1.0.1) e configurazione Render
+
+La versione in produzione è la v1.0.1 ([release notes](RELEASE_NOTES_v1.0.1.md)).
+La v1.0.2 è in preparazione e non è rilasciata; il perimetro è tracciato nella issue
+[#98](https://github.com/matteocavo/rome-mobility-intelligence/issues/98).
+
+Configurazione effettiva del servizio Render:
+
+- servizio Docker sul piano Free, branch `main`;
+- Dockerfile `Dockerfile.zero-cost`: il bundle privato del modello viene verificato e
+  incorporato nell'immagine durante la build tramite secret file, senza download a runtime
+  ([dettagli](ZERO_COST_DEPLOYMENT.md#artifact-delivery-decision));
+- **Auto-Deploy Off**: il merge su `main` non avvia deploy. Ogni deploy è manuale, richiede
+  un'approvazione esplicita e dispone del rollback ai deploy precedenti.
+
+L'allineamento della revisione live alla revisione approvata fa parte della v1.0.2.

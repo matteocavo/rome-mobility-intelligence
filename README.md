@@ -1,9 +1,14 @@
-# Rome Mobility Intelligence v1.0.1
+# Rome Mobility Intelligence
+
+**🇮🇹 Italiano** | [🇬🇧 English](README_EN.md)
 
 Rome Mobility Intelligence stima la probabilità che un mezzo del trasporto pubblico di Roma
 arrivi **con almeno cinque minuti di ritardo alla fermata successiva**. Collega osservazioni
 GTFS/GTFS-Realtime, un classificatore scikit-learn, un servizio FastAPI e una dashboard
 interattiva. La mappa mostra fermate e geometrie GTFS statiche, non le posizioni live dei veicoli.
+
+Versione corrente: **v1.0.1**. La v1.0.2 è in preparazione e non è ancora rilasciata
+([stato attuale e roadmap](#stato-attuale-e-roadmap)).
 
 **[Apri la dashboard](https://matteocavo.github.io/rome-mobility-intelligence/)** —
 l'API su Render Free può impiegare tempo a riattivarsi. La vista iniziale usa uno snapshot
@@ -35,6 +40,52 @@ Digitale (AgID).
 Rome Mobility Intelligence è un progetto indipendente e distinto da Rome Public Transport
 Reliability, al quale si riferisce la pubblicazione su dati.gov.it.
 
+## Stato attuale e roadmap
+
+Lo stato distingue ciò che è operativo da ciò che è soltanto preparato o pianificato.
+La pianificazione è tracciata nelle issue e nelle milestone del repository.
+
+**Operativo (v1.0.1)**
+
+- Frontend GitHub Pages e backend FastAPI su Render Free, con inference sklearn lato server,
+  scoring corrente Databricks e prediction history su Neon.
+- Persist della popolazione corrente avviato a evento: al termine del refresh downstream, il task
+  Databricks 14 invia un `workflow_dispatch` a `persist-current-predictions.yml`. Il workflow non
+  ha più un cron; resta possibile un dispatch manuale.
+  [Ordine di attivazione, semantica degli errori e rollback](docs/PERSISTENCE_EVENT_DISPATCH.md).
+- Backend Render: servizio Docker sul piano Free, build da `Dockerfile.zero-cost` con il modello
+  privato incorporato al momento della build, **Auto-Deploy Off**: ogni deploy è manuale e
+  approvato esplicitamente.
+
+**Completato**
+
+- M1 — Gold Snapshot Hardening: milestone chiusa (PR #92 e #96).
+- Contratto degli ID operativi in Persist: PR #95 mergiata ma **non ancora validata in
+  produzione** (#94).
+
+**In preparazione per la v1.0.2** (tracking: [#98](https://github.com/matteocavo/rome-mobility-intelligence/issues/98))
+
+- #93: Persist non viene inviato quando lo snapshot sorgente è già stale. In implementazione,
+  non ancora operativo.
+- Allineamento della revisione live del backend Render alla revisione approvata.
+- Release notes in `docs/RELEASE_NOTES_v1.0.2.md`, come per v1.0.0 e v1.0.1.
+
+**Preparato ma inattivo**
+
+- Gold Snapshot (aggregati storici statici): codice mergiato e gate chiusi. L'attivazione (#86)
+  è subordinata alla clearance delle licenze (#80) e richiede autorizzazioni separate.
+  [Runbook di attivazione](docs/GOLD_SNAPSHOT_ACTIVATION.md).
+- Orchestrazione n8n su OCI: deployment preparato, provisioning non eseguito (sezione successiva).
+
+**Futuro, non operativo**
+
+- Monitoraggio live dei veicoli (#88): subordinato alla clearance delle licenze; la PR #74 è
+  sospesa.
+- Predizione real-time, qualità e osservabilità del modello, infrastruttura e scalabilità:
+  milestone M2–M7 aperte.
+
+Nessuna di queste attività modifica il modello, il contratto ML o le soglie.
+
 ## Stato operativo ed evidenze di infrastruttura
 
 **Orchestrazione OCI opzionale — Deployment preparato; provisioning non ancora eseguito.**
@@ -59,8 +110,10 @@ Backend: <https://rome-mobility-intelligence-matteocavo.onrender.com>. [Risultat
 **Orchestrator low-code principale previsto: n8n Community Edition su OCI Always Free**. Il progetto mantiene un layer
 low-code/no-code reale e significativo, principale se tecnicamente sostenibile a costo zero.
 **GitHub Actions: zero-cost fallback scheduler**, temporaneo e best-effort, solo con opt-in.
-Il cron richiede due esecuzioni/ora, ma la delivery osservata è irregolare: non garantisce
-una cadenza di 30 minuti. [Limiti e diagnostica](docs/ZERO_COST_DEPLOYMENT.md#schedule-and-failure-semantics).
+Il workflow Persist non usa più un cron: viene avviato dal task Databricks 14 dopo il refresh
+downstream, quindi la cadenza segue i cicli Databricks e non è garantita.
+[Dispatch a evento](docs/PERSISTENCE_EVENT_DISPATCH.md) ·
+[limiti e diagnostica storici del cron](docs/ZERO_COST_DEPLOYMENT.md#schedule-and-failure-semantics).
 n8n: integrazione low-code scelta e preparata, non ancora installata su OCI.
 Una subscription n8n Cloud a pagamento non può essere un requisito obbligatorio.
 La delivery privata del modello su Render e i controlli production della v1.0.1 sono
@@ -153,7 +206,7 @@ fuori Git. [Valutazione reale](docs/REAL_MODEL_EVALUATION.md). Vedere
 | `GET /model/info` | Tipo modello, timestamp, hash/versione contratto, soglia, metriche validation/TEST e flag synthetic; 503 senza modello |
 | `POST /predict` | Una osservazione con esattamente le 47 feature |
 | `POST /predict/batch` | Lista di osservazioni; max 100, configurabile verso il basso |
-| `GET /predictions/current?limit=50` | Latest available current scoring snapshot, inference read-only e freshness |
+| `GET /predictions/current?limit=50` | Ultimo snapshot di scoring corrente disponibile, inference read-only e freshness |
 
 Il modello si carica una volta all'avvio tramite il loader trusted. La soglia viene dai metadata
 (0.35 per il modello reale corrente), mai dalla richiesta. Le fixture sintetiche sono rifiutate
@@ -173,8 +226,10 @@ aggiornati insieme da risposte API coerenti. Se il refresh fallisce, gli ultimi 
 validi restano visibili come LKG/STALE con il watermark originale e l'errore di connessione;
 l'interfaccia consente un nuovo tentativo.
 
-La pubblicazione usa GitHub Actions da `main`; frontend e backend sono live e gli
-endpoint pubblici sono stati verificati su dati reali. Il servizio Render Free può andare in sleep e avere un cold start; non è
+La pubblicazione del frontend usa GitHub Actions da `main`; frontend e backend sono live e gli
+endpoint pubblici sono stati verificati su dati reali. Il backend Render non si aggiorna
+automaticamente dal merge: Auto-Deploy è disattivato e ogni deploy è manuale.
+Il servizio Render Free può andare in sleep e avere un cold start; non è
 garantito un aggiornamento real-time. Geografia e forme derivano dal catalogo GTFS statico;
 non vengono mostrate posizioni live o simulate dei veicoli.
 
@@ -195,7 +250,7 @@ Schema gestito da `alembic upgrade head`, mai creato automaticamente all'avvio.
 
 ## Orchestrazione n8n Community
 
-Primary: n8n Community su OCI Always Free, con workflow importabili e inattivi in [ops/n8n](ops/n8n/README.md).
+Primary previsto: n8n Community su OCI Always Free, con workflow importabili e inattivi in [ops/n8n](ops/n8n/README.md).
 Schedule ogni 30 minuti, cold-start wait/retry finiti e summary compatti; webhook separato con Header Auth.
 Il client server-side FastAPI usa soltanto URL HTTPS configurata, host esplicitamente fidato,
 secret privato e payload minimo. Nessuna n8n Admin API/key; Compose OCI preparato,
@@ -229,17 +284,6 @@ isolamento del TEST, endpoint e persistenza/ricaricamento in un nuovo processo.
 Mypy rinviato: le verifiche attuali usano ruff e test funzionali per evitare override rumorosi
 delle API pandas/sklearn; non viene dichiarata copertura statica completa.
 
-## Roadmap
-
-1. Revisionare il primo artifact reale e il protocollo di valutazione.
-2. Acquisire nuove date TEST indipendenti e rivalidare prima del serving operativo.
-3. Accettare freshness, autenticazione e serving inference.
-4. Preparare il deployment sicuro prima dello smoke n8n Cloud; mantenere i workflow inattivi.
-5. Release pubblica v1.0.0: frontend Pages, backend Render e smoke test reali completati.
-
-Nessuna modifica al core, ai Job o a Databricks è richiesta da questa foundation.
-[Architettura e responsabilità](docs/ARCHITECTURE.md).
-
 ## Artifact reale locale
 
 Per avviare soltanto metadata/readiness con il bundle validato, presente solo sulla macchina di training:
@@ -266,21 +310,10 @@ Permessi runtime e verifiche: [workload identity](docs/WORKLOAD_IDENTITY.md).
 Artifact path assoluto sotto MODEL_ARTIFACT_ROOT e MODEL_ARTIFACT_MANIFEST_SHA256 esterna sono
 obbligatori se si configura un modello. La copia in artifacts/ resta staging storico; la copia
 servita locale è fuori da OneDrive, in storage con ACL restrittive. Un clone non include la pin
-né il modello. Query: deadline 120s, coda massima 1s, un solo worker SQL per warehouse/processo,
+né il modello. Query: deadline 120 s, coda massima 1 s, un solo worker SQL per warehouse/processo,
 STATEMENT_TIMEOUT di sessione e LIMIT server-side. [Dettagli e limiti](docs/RUNTIME_SECURITY.md).
 
-## License and Data Attribution
-
-Original source code is Open Source under the [Apache License 2.0](LICENSE).
-Copyright 2026 Matteo Cavo.
-
-Third-party components and public transport data remain under their applicable
-upstream licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for Roma
-data attribution, licensing exceptions and the scope of the original work.
-
-Se il progetto ti è utile per le tue analisi sul trasporto pubblico, puoi lasciare una stella al repository.
-
-## Frontend pubblico
+## Dashboard frontend
 
 Il dashboard React/Vite è isolato in [`frontend/`](frontend/README.md), con interfaccia
 IT/EN e mappa Leaflet. Usa le API pubbliche read-only per la popolazione scoring corrente e le predizioni
@@ -288,11 +321,18 @@ persistite, senza endpoint autenticati né fallback automatici ai mock. Build e 
 del backend FastAPI restano indipendenti. I limiti attuali di geografia e modalità
 sono documentati nel contratto frontend.
 
-## Static last-known-good snapshot (v1.0.1)
+## Snapshot statico last-known-good (v1.0.1)
 
-The public dashboard uses a static last-known-good snapshot generated exclusively from previously acquired production data to provide an immediate first render on GitHub Pages. The frontend then hydrates automatically from the live API when the Render backend becomes available. Snapshot values retain their original observation timestamp and are never presented as newly acquired live data. The snapshot is validated before replacement; a failed refresh leaves the previous valid snapshot untouched. This remains compatible with the zero-cost GitHub Pages + Render Free deployment model.
+La dashboard pubblica usa uno snapshot statico last-known-good, generato esclusivamente da dati
+production già acquisiti, per offrire un primo render immediato su GitHub Pages. Il frontend si
+aggiorna poi automaticamente dalle API live quando il backend Render diventa disponibile. I valori
+dello snapshot conservano il timestamp di osservazione originale e non vengono mai presentati come
+dati live appena acquisiti. Lo snapshot viene validato prima della sostituzione; un refresh fallito
+lascia invariato lo snapshot valido precedente. L'approccio resta compatibile con il modello di
+deployment zero-cost GitHub Pages + Render Free.
 
-Snapshot refresh PRs use a stable branch and require the normal frontend/backend checks before human merge; GITHUB_TOKEN cannot bypass branch protection.
+Le PR di refresh dello snapshot usano un branch stabile e richiedono i normali check frontend/backend
+prima del merge umano; `GITHUB_TOKEN` non può aggirare la branch protection.
 
 Il workflow manuale `refresh-snapshot.yml` parte solo da `main`, conserva il candidato
 validato durante il cambio di branch e aggiorna `snapshot-refresh` senza force push.
@@ -306,3 +346,14 @@ Prima di considerare verificata l'automazione, eseguire una prova su GitHub:
 controllare il numero della PR su due esecuzioni, lo SHA dei check, il rispetto
 della protezione di `main` e il deploy Pages dopo un eventuale merge autorizzato.
 I test locali simulano Git/GitHub CLI e non sostituiscono questa verifica remota.
+
+## Licenza e attribuzione dei dati
+
+Il codice sorgente originale è open source con [Apache License 2.0](LICENSE).
+Copyright 2026 Matteo Cavo.
+
+I componenti di terze parti e i dati del trasporto pubblico restano soggetti alle rispettive
+licenze upstream. Vedere [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) per l'attribuzione
+dei dati di Roma, le eccezioni di licenza e il perimetro dell'opera originale.
+
+Se il progetto ti è utile per le tue analisi sul trasporto pubblico, puoi lasciare una stella al repository.

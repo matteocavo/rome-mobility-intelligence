@@ -52,7 +52,12 @@ between this workflow's runs, not with independent manual clients/n8n.
 
 ## Schedule and failure semantics
 
-Fallback cron `17,47 * * * *` UTC requests delivery twice per hour when explicitly enabled.
+> **Current state:** `persist-current-predictions.yml` no longer has a cron. Databricks task 14
+> dispatches it after the downstream refresh; see
+> [PERSISTENCE_EVENT_DISPATCH.md](PERSISTENCE_EVENT_DISPATCH.md). The cron description below is
+> historical. The wake, readiness and failure semantics of the client are unchanged.
+
+Historical fallback cron `17,47 * * * *` UTC requests delivery twice per hour when explicitly enabled.
 It is **temporary / best-effort zero-cost fallback orchestration**, not guaranteed
 30-minute real-time scheduling. Classification: **BEST-EFFORT TEMPORARY FALLBACK**.
 This cadence does not select the future low-code production orchestrator or its schedule. To change
