@@ -60,14 +60,15 @@ La pianificazione è tracciata nelle issue e nelle milestone del repository.
 **Completato**
 
 - M1 — Gold Snapshot Hardening: milestone chiusa (PR #92 e #96).
+- Allineamento del backend Render alla revisione approvata `9d81985`: deploy manuale controllato
+  riuscito l'8 dicembre 2026, con `/health` e `/ready` HTTP 200. Auto-Deploy resta Off.
 - Contratto degli ID operativi in Persist: PR #95 mergiata ma **non ancora validata in
-  produzione** (#94).
+  produzione**. La validazione operativa (#94) attende il prossimo Persist naturale.
 
 **In preparazione per la v1.0.2** (tracking: [#98](https://github.com/matteocavo/rome-mobility-intelligence/issues/98))
 
 - #93: Persist non viene inviato quando lo snapshot sorgente è già stale. In implementazione,
   non ancora operativo.
-- Allineamento della revisione live del backend Render alla revisione approvata.
 - Release notes in `docs/RELEASE_NOTES_v1.0.2.md`, come per v1.0.0 e v1.0.1.
 
 **Preparato ma inattivo**
