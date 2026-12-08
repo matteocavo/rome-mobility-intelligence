@@ -107,7 +107,9 @@ No table read, no Warehouse query, no retry. Gold refresh and the incremental/fu
 unaffected; no `bronze_age_seconds` metric is added here.
 
 ### Retry and repair of this job (#93)
-The job has no automatic task retries (`max_retries` unset, `max_concurrent_runs` 1). In every
+The job sets no `max_retries` (`max_concurrent_runs` 1), but it runs on serverless compute with
+auto-optimization (`disable_auto_optimization` unset), which retries failed tasks automatically:
+on 2026-12-08 task 14 ran twice (attempt 0 and 1) within run 972758723083796. In every
 attempt task 08 first writes the task value `{"status": "unpublished"}` and replaces it with the
 contract only after all checks; task 14 refuses the marker (`unpublished_source_metadata`). This
 protects against an earlier contract of the same run being read after a failed publication.
@@ -133,3 +135,15 @@ This only reverts the source admission. It is distinct from the orchestration ro
 (which removes task 14 and restores the cron) and does not touch the workflow or the job.
 1. Re-import the previous notebook 14 (dispatch without admission).
 2. Re-import the previous notebook 08 (the extra task value is harmless to the previous 14).
+
+### Rollout status (2026-12-08)
+- Notebook 08 (RPT `0815d19`) imported 12:20 UTC; notebook 14 (RMI `c153b2e`) imported ~13:21 UTC.
+- Cycle 972758723083796 (15:31 UTC): automatic compaction committed `OPTIMIZE` between task 08
+  validation and its "still the latest version" re-check, so task 08 left the `unpublished` marker
+  and task 14 failed closed (`unpublished_source_metadata`, two attempts) on a fresh source (feed
+  age 453 s): that cycle's Persist did not run. This was a false rejection, not a stale source.
+- Notebook 14 was rolled back to the previous version (`7cf83ec`) at 17:11 UTC; notebook 08 stays
+  on `0815d19` (harmless to the previous task 14). The RPT correction accepts only `OPTIMIZE`
+  commits after the validated write (matteocavo/rome-public-transport-reliability, branch
+  `fix/scoring-contract-optimize-race`). Task 14 is re-imported only after that fix is merged and
+  separately authorized; the seven-night validation count is suspended until then.
