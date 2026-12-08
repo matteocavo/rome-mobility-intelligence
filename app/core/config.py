@@ -59,6 +59,21 @@ class Settings(BaseSettings):
     public_client_ip_header: Literal["none", "cf-connecting-ip"] = "none"
     public_trusted_proxy_cidrs: list[str] = []
 
+    realtime_enabled: bool = True
+    realtime_vehicle_positions_url: str = (
+        "https://romamobilita.it/wp-content/uploads/shared/rome_rtgtfs_vehicle_positions_feed.pb"
+    )
+    realtime_allowed_hosts: list[str] = ["romamobilita.it", "www.romamobilita.it"]
+    realtime_ttl_seconds: int = Field(default=60, ge=30, le=600)
+    realtime_connect_timeout_seconds: float = Field(default=3, gt=0, le=10)
+    realtime_read_timeout_seconds: float = Field(default=6, gt=0, le=15)
+    realtime_max_bytes: int = Field(default=1_048_576, ge=1024, le=4_194_304)
+    realtime_max_vehicles: int = Field(default=3000, ge=1, le=5000)
+    realtime_backoff_base_seconds: float = Field(default=15, ge=1, le=300)
+    realtime_backoff_max_seconds: float = Field(default=300, ge=1, le=1800)
+    realtime_max_stale_seconds: int = Field(default=900, ge=60, le=3600)
+    realtime_feed_stale_seconds: int = Field(default=300, ge=60, le=1800)
+
     @field_validator("model_artifact_path", mode="before")
     @classmethod
     def empty_artifact_is_unconfigured(cls, value):

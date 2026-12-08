@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 
 from app import __version__
-from app.api.routes import analytics, health, history, inference, model, public
+from app.api.routes import analytics, health, history, inference, model, public, realtime
 from app.core.config import Settings
 from app.core.deployment import validate_deployment
 from app.core.http_security import HttpSecurity
@@ -22,6 +22,7 @@ from app.persistence.public_history import PublicHistory
 from app.services.historical_analytics import HistoricalAnalytics
 from app.services.model_service import ModelService
 from app.services.public_population import PublicPopulation
+from app.services.realtime_vehicles import RealtimeVehicleService
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -44,6 +45,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             geography,
             test_mode=cfg.environment == "test",
         )
+        app.state.realtime = RealtimeVehicleService(cfg)
         app.state.model = None
         app.state.model_error = False
         app.state.initialized = False
@@ -76,6 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             app.state.database.dispose()
+            await app.state.realtime.aclose()
             app.state.initialized = False
 
     production = cfg.environment == "production"
@@ -90,6 +93,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.include_router(health.router)
     application.include_router(public.router)
+    application.include_router(realtime.router)
     application.include_router(analytics.router)
     service_auth = [Depends(require_service_key)]
     application.include_router(model.router, dependencies=service_auth)

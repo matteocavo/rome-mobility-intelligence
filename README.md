@@ -160,6 +160,7 @@ Il modello si carica una volta all'avvio tramite il loader trusted. La soglia vi
 dagli endpoint inference fuori da `ENVIRONMENT=test`. `/ready` non esegue query SQL.
 [Contratti, errori, esempi sintetici e limiti](docs/INFERENCE_API.md).
 Prediction history PostgreSQL è opzionale e disabilitata di default.
+Mappa veicoli GTFS-Realtime (`/public/realtime/*`, dati informativi Roma Servizi per la Mobilità, licenza di riutilizzo non verificata): [docs/REALTIME_VEHICLES.md](docs/REALTIME_VEHICLES.md).
 
 ## Frontend pubblico — v1.0.1
 

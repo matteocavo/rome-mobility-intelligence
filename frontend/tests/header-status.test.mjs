@@ -12,7 +12,8 @@ import { JSDOM } from 'jsdom';
 const temporary = mkdtempSync(join(resolve('tests'), '.compiled-header-'));
 after(() => rmSync(temporary, { recursive: true, force: true }));
 for (const file of ['components/Header.tsx', 'components/GithubIcon.tsx', 'i18n/translations.ts',
-  'components/CentralMobilityMap.tsx', 'api/geography.ts', 'api/presentation.ts']) {
+  'components/CentralMobilityMap.tsx', 'api/geography.ts', 'api/presentation.ts',
+  'realtime/useRealtimeVehicles.ts', 'realtime/RealtimePanel.tsx', 'realtime/strings.ts']) {
   let code = ts.transpileModule(readFileSync(join('src', file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX },
   }).outputText.replace(/(from\s+['"])(\.[^'"]+)(['"])/g,
@@ -23,6 +24,9 @@ for (const file of ['components/Header.tsx', 'components/GithubIcon.tsx', 'i18n/
   mkdirSync(dirname(target), { recursive: true });
   writeFileSync(target, code);
 }
+// Network client is irrelevant to SSR markup; stub it.
+mkdirSync(join(temporary, 'api'), { recursive: true });
+writeFileSync(join(temporary, 'api/client.js'), 'export class PublicApiError extends Error {}; export const api = {};');
 const { Header } = await import(pathToFileURL(join(temporary, 'components/Header.js')));
 const { translations } = await import(pathToFileURL(join(temporary, 'i18n/translations.js')));
 const { CentralMobilityMap } = await import(pathToFileURL(join(temporary, 'components/CentralMobilityMap.js')));
