@@ -161,9 +161,33 @@ Closing the GitHub gate does **not** preserve the snapshot: the next Pages deplo
 GitHub gate open and close only the producer (action 1).
 Code rollback is a revert of the merge commit; the live endpoint path is untouched throughout.
 
-## Capacity note (measured 2026-12-07, F2)
-Real payload 32,391 of 60,000 characters with 539 temporal rows (~41 B gzip per temporal row).
-Levels (dispatch-input characters): `OK` < 45,000; `WARNING` >= 45,000; `CRITICAL` >= 54,000;
-`OVER_BUDGET` > 60,000 (nothing is sent, nothing truncated). The inline ceiling is about 1,000
-temporal rows. If `WARNING` appears, plan the alternative transport (UC Volume + Files API) before
-it is needed; it is intentionally not implemented here.
+## Capacity note (measured 2026-12-07, F2; transport decision H3, 2026-12-08)
+Real payload: 32,391 of 60,000 characters with 539 temporal rows (~41 B gzip per temporal row).
+
+Levels are counted in dispatch-input characters and are unchanged:
+
+| Level | Range |
+| --- | --- |
+| `OK` | < 45,000 |
+| `WARNING` | >= 45,000 |
+| `CRITICAL` | >= 54,000 |
+| `OVER_BUDGET` | > 60,000; nothing is sent and nothing is truncated |
+
+The offline H3 benchmark (#84, see `GOLD_SNAPSHOT_CAPACITY.md`) gives an F2-anchored estimate for
+v1. This is an estimate, not a guarantee, and the contract cap stays at 1,488 rows:
+
+| Threshold | Temporal rows (approx.) |
+| --- | ---: |
+| `WARNING` | ~800 |
+| `CRITICAL` | ~990 |
+| Budget (60,000) | ~1,110 |
+
+Decision:
+- v1 inline transport stays unchanged for activation.
+- v2a is rejected.
+- v2b is a conditional fallback only and is not implemented.
+- Transport by reference (UC Volume + Files API) is the preferred future solution, subject to a
+  separate feasibility check tracked in M2.
+
+The first operational `WARNING` triggers a review of the transport decision, not an automatic
+migration.
