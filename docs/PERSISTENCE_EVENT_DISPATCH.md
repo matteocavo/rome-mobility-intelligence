@@ -53,3 +53,83 @@ Persist does not run until the next successful refresh or a manual dispatch.
 ## Rollback
 Remove task 14 from the job and restore the previous workflow file (cron `40 1-23/3 * * *`) with
 its assertion in `tests/test_actions_scheduler.py`.
+
+## Source admission before dispatch (#93)
+
+During the night service gap the Rome GTFS-RT feed can arrive with zero entities. Task 08 then
+selects the last non-empty feed, and the snapshot may already be older than the backend window
+when task 14 runs (run 299754792457807: feed 01:49:48 UTC, age 7443 s at dispatch, Persist 422).
+The Bronze feed header timestamp keeps advancing during this gap, so the age of the Bronze header
+does not necessarily measure the age of the last feed with usable entities; only the snapshot
+selected by task 08 does. Task 14 now admits the source before reading the token:
+
+- Input: task value `persist_source_v1` set by `scoring_input_08` **of the same job run**. Task 08
+  publishes it only after its original validations, and only if the Delta version it names holds
+  exactly the selected feed, batch and row count (and is still the latest version). Publication is
+  isolated: if it fails, task 08 prints a fixed diagnostic, publishes nothing and still succeeds,
+  so the Gold refresh is unaffected. Task values are scoped to the job run, so a contract from
+  another run cannot be read; within the same run see "Retry and repair" below. There is no
+  default: a missing value never admits.
+- Age: `now - selected_feed_timestamp`, computed at dispatch time (and again right after the token
+  is read), compared with the limit before any rounding. Non-finite clocks (NaN, +inf, -inf) are
+  refused. Task 08's `feed_age_seconds` is preparation-time only and is not reused.
+- Admission limit: `7200 - 822 = 6378 s`. The backend gate (7200 s) is unchanged.
+- Margin, 822 s: a conservative empirical margin, not a guaranteed end-to-end maximum. It is the
+  deterministic Persist client budget, 750 s (warm-up 240 s + 3 attempts x 140 s + delays 30 s and
+  60 s), plus the largest observed task 14 end -> first persist response latency, 72 s (30
+  event-driven cycles, 2026-12-04..08, p50 66 s). GitHub does not bound runner queueing; the
+  observed value includes it but a longer queue remains possible. Replaying the 30 cycles: one skip
+  (#145, which got 422 anyway) and zero excluded snapshots that had persisted successfully
+  (largest admitted age 5017 s).
+
+| Outcome | Task state | Dispatch | Meaning |
+|---|---|---|---|
+| `dispatched` | SUCCESS | yes | Source within the limit and GitHub accepted the dispatch (HTTP 204). It does **not** mean Persist completed: judge that from the Persist run. |
+| `skipped_stale_source` | SUCCESS | no | Valid metadata, source older than 6378 s (expected, e.g. empty night feed). The token is not read. |
+| `missing_source_metadata` | FAILED | no | No task value from task 08 in this run |
+| `unpublished_source_metadata` | FAILED | no | Task 08 wrote its `{"status": "unpublished"}` marker but did not complete the publication in its latest attempt. The token is not read. |
+| `invalid_source_metadata` | FAILED | no | Schema, type, UUID, epoch or feed/preparation incoherence |
+| `future_source_timestamp` | FAILED | no | Feed or preparation time after the dispatch clock (zero tolerance) |
+| `invalid_clock` | FAILED | no | Dispatch clock not a finite number |
+| `secret_read_error` | FAILED | no | The token could not be read (details never printed) |
+| `github_http_*`, `egress_or_network_error`, ... | FAILED | attempted | Dispatch failures, unchanged |
+| `internal_error:<ExceptionClass>` | FAILED | unknown | Unexpected exception; class name only, never its message |
+
+Every path prints one JSON outcome line on stdout and, when possible, sets task value
+`persist_dispatch_outcome`; a failure to publish it prints `{"outcome_task_value_published": false}`
+and never replaces the original error. Counting without compute (Jobs API only):
+- SUCCESS paths: `databricks jobs get-run-output <task 14 run id>` -> `notebook_output.result`
+  (the `notebook.exit` value, returned only on success paths).
+- FAILED paths: the same call returns `notebook_output: {}` and `error: "<Class>: <fixed category>"`
+  (verified on an existing failed task run of this workspace). The stdout line is also in the
+  exported run view (`databricks jobs export-run <task run id> --views-to-export CODE`).
+No table read, no Warehouse query, no retry. Gold refresh and the incremental/full selection are
+unaffected; no `bronze_age_seconds` metric is added here.
+
+### Retry and repair of this job (#93)
+The job has no automatic task retries (`max_retries` unset, `max_concurrent_runs` 1). In every
+attempt task 08 first writes the task value `{"status": "unpublished"}` and replaces it with the
+contract only after all checks; task 14 refuses the marker (`unpublished_source_metadata`). This
+protects against an earlier contract of the same run being read after a failed publication.
+Databricks does not document which attempt `taskValues.get` returns after a repair, and if the
+marker write itself fails, task 08 stops publishing (`stage: marker`, `marker_written: false`) but an
+earlier value could in principle remain readable: that residual risk is not removed.
+Operational constraint: **manual repairs of this job are not authorized during the #93 validation**;
+wait for the next natural cycle instead.
+
+### #93 rollout (each step needs separate authorization; no job configuration change)
+1. Import RPT notebook 08.
+2. On the first natural cycle, read the `persist_source_v1` task value of `scoring_input_08`
+   (Jobs API, no compute) and check it matches the printed `selected_feed_timestamp` and batch id.
+   Task 14 is still the previous version and keeps dispatching as before.
+   Measure the task 08 duration against the baseline: median 450 s, max 491 s over 32 cycles,
+   timeout 720 s. The timeout is not raised in advance.
+3. Import notebook 14.
+4. Validate for seven consecutive nights: expected `skipped_stale_source` on empty-feed windows
+   **and** `dispatched` + Persist SUCCESS on fresh cycles. Absence of 422 alone is not sufficient.
+
+### #93 rollback (reverse order, no job configuration change)
+This only reverts the source admission. It is distinct from the orchestration rollback above
+(which removes task 14 and restores the cron) and does not touch the workflow or the job.
+1. Re-import the previous notebook 14 (dispatch without admission).
+2. Re-import the previous notebook 08 (the extra task value is harmless to the previous 14).
