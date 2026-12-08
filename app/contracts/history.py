@@ -28,6 +28,13 @@ class PredictionRecord(Prediction):
     source_silver_version: int | None = Field(default=None, ge=0)
     feature_preparation_batch_id: OperationalId | None = None
 
+    @field_validator("route_id", "vehicle_id", "target_next_stop_id", mode="before")
+    @classmethod
+    def empty_optional_id(cls, value):
+        # The source encodes an absent optional identifier as "". Only these nullable,
+        # non-key fields map "" to None; required natural-key identifiers stay fail-closed.
+        return None if isinstance(value, str) and value == "" else value
+
     @field_validator("prediction_generated_at")
     @classmethod
     def utc(cls, value):
