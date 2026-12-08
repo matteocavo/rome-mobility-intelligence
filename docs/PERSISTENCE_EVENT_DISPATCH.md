@@ -67,8 +67,9 @@ selected by task 08 does. Task 14 now admits the source before reading the token
   publishes it only after its original validations, and only if the Delta version it names holds
   exactly the selected feed, batch and row count (and is still the latest version). Publication is
   isolated: if it fails, task 08 prints a fixed diagnostic, publishes nothing and still succeeds,
-  so the Gold refresh is unaffected. Task values are scoped to the job run, so no earlier contract
-  can be read in its place. There is no default: a missing value never admits.
+  so the Gold refresh is unaffected. Task values are scoped to the job run, so a contract from
+  another run cannot be read; within the same run see "Retry and repair" below. There is no
+  default: a missing value never admits.
 - Age: `now - selected_feed_timestamp`, computed at dispatch time (and again right after the token
   is read), compared with the limit before any rounding. Non-finite clocks (NaN, +inf, -inf) are
   refused. Task 08's `feed_age_seconds` is preparation-time only and is not reused.
@@ -86,6 +87,7 @@ selected by task 08 does. Task 14 now admits the source before reading the token
 | `dispatched` | SUCCESS | yes | Source within the limit and GitHub accepted the dispatch (HTTP 204). It does **not** mean Persist completed: judge that from the Persist run. |
 | `skipped_stale_source` | SUCCESS | no | Valid metadata, source older than 6378 s (expected, e.g. empty night feed). The token is not read. |
 | `missing_source_metadata` | FAILED | no | No task value from task 08 in this run |
+| `unpublished_source_metadata` | FAILED | no | Task 08 wrote its `{"status": "unpublished"}` marker but did not complete the publication in its latest attempt. The token is not read. |
 | `invalid_source_metadata` | FAILED | no | Schema, type, UUID, epoch or feed/preparation incoherence |
 | `future_source_timestamp` | FAILED | no | Feed or preparation time after the dispatch clock (zero tolerance) |
 | `invalid_clock` | FAILED | no | Dispatch clock not a finite number |
@@ -104,11 +106,24 @@ and never replaces the original error. Counting without compute (Jobs API only):
 No table read, no Warehouse query, no retry. Gold refresh and the incremental/full selection are
 unaffected; no `bronze_age_seconds` metric is added here.
 
+### Retry and repair of this job (#93)
+The job has no automatic task retries (`max_retries` unset, `max_concurrent_runs` 1). In every
+attempt task 08 first writes the task value `{"status": "unpublished"}` and replaces it with the
+contract only after all checks; task 14 refuses the marker (`unpublished_source_metadata`). This
+protects against an earlier contract of the same run being read after a failed publication.
+Databricks does not document which attempt `taskValues.get` returns after a repair, and if the
+marker write itself fails, task 08 stops publishing (`stage: marker`, `marker_written: false`) but an
+earlier value could in principle remain readable: that residual risk is not removed.
+Operational constraint: **manual repairs of this job are not authorized during the #93 validation**;
+wait for the next natural cycle instead.
+
 ### #93 rollout (each step needs separate authorization; no job configuration change)
 1. Import RPT notebook 08.
 2. On the first natural cycle, read the `persist_source_v1` task value of `scoring_input_08`
    (Jobs API, no compute) and check it matches the printed `selected_feed_timestamp` and batch id.
    Task 14 is still the previous version and keeps dispatching as before.
+   Measure the task 08 duration against the baseline: median 450 s, max 491 s over 32 cycles,
+   timeout 720 s. The timeout is not raised in advance.
 3. Import notebook 14.
 4. Validate for seven consecutive nights: expected `skipped_stale_source` on empty-feed windows
    **and** `dispatched` + Persist SUCCESS on fresh cycles. Absence of 422 alone is not sufficient.

@@ -44,6 +44,7 @@ OBSERVED_MAX_DISPATCH_LATENCY_SECONDS = 72
 DISPATCH_MARGIN_SECONDS = CLIENT_WORST_CASE_SECONDS + OBSERVED_MAX_DISPATCH_LATENCY_SECONDS
 ADMISSION_MAX_SOURCE_AGE_SECONDS = BACKEND_MAX_SOURCE_AGE_SECONDS - DISPATCH_MARGIN_SECONDS
 MIN_VALID_EPOCH = 1_577_836_800  # 2020-01-01T00:00:00Z
+UNPUBLISHED_MARKER = {"status": "unpublished"}  # written first by task 08 in every attempt
 _CONTRACT_FIELDS = frozenset({
     "schema_version", "selected_feed_timestamp", "scoring_batch_id", "source_silver_version",
     "output_table_version", "rows", "prepared_at_epoch",
@@ -115,6 +116,9 @@ def evaluate_source(raw, now):
         contract = json.loads(raw) if isinstance(raw, str) else None
     except ValueError:
         contract = None
+    if contract == UNPUBLISHED_MARKER:
+        # Task 08 wrote its marker but did not complete the publication in its latest attempt.
+        raise SourceAdmissionError("unpublished_source_metadata")
     if not isinstance(contract, dict) or set(contract) != _CONTRACT_FIELDS:
         raise SourceAdmissionError("invalid_source_metadata")
     if contract["schema_version"] != 1 or type(contract["schema_version"]) is not int:

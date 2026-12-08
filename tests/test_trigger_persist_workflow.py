@@ -410,3 +410,40 @@ def test_outcome_publication_failure_keeps_a_successful_dispatch_successful():
     dispatcher = Mock(return_value={"status": 204})
     result = n14.main(utils, clock=lambda: FEED + 1000, dispatcher=dispatcher, out=lines.append)
     assert result["outcome"] == "dispatched"
+
+
+# --- Unpublished marker from task 08 (retry/repair protection) ---------------------------------
+
+MARKER = json.dumps({"status": "unpublished"})
+
+
+def test_unpublished_marker_is_recognised_explicitly():
+    with pytest.raises(n14.SourceAdmissionError) as error:
+        n14.evaluate_source(MARKER, FEED + 1000)
+    assert str(error.value) == "unpublished_source_metadata"
+
+
+@pytest.mark.parametrize(
+    "raw", [json.dumps({"status": "unpublished", "x": 1}), json.dumps({"status": "published"})]
+)
+def test_marker_lookalikes_are_invalid_not_unpublished(raw):
+    with pytest.raises(n14.SourceAdmissionError) as error:
+        n14.evaluate_source(raw, FEED + 1000)
+    assert str(error.value) == "invalid_source_metadata"
+
+
+def test_marker_fails_without_reading_the_token_or_dispatching():
+    utils, dispatcher = FakeUtils(MARKER), Mock()
+    _, error, lines, published = run_main(utils, FEED + 1000, dispatcher)
+    assert str(error) == "unpublished_source_metadata"
+    assert lines == [{"outcome": "failed", "error": "unpublished_source_metadata"}]
+    assert json.loads(published[0]["value"])["error"] == "unpublished_source_metadata"
+    dispatcher.assert_not_called()
+    assert "secret" not in utils.calls
+
+
+def test_published_contract_still_dispatches_normally():
+    utils, dispatcher = FakeUtils(contract()), Mock(return_value={"status": 204})
+    result, error, _, _ = run_main(utils, FEED + 1000, dispatcher)
+    assert error is None and result["outcome"] == "dispatched"
+    dispatcher.assert_called_once()
