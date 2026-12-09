@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="322" viewBox="0 0 640 322" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,&#x27;Segoe UI&#x27;,&#x27;Noto Sans&#x27;,Helvetica,Arial,sans-serif">
+<title id="t">RMI architecture (overview)</title><desc id="d">Databricks provides scoring input and Gold aggregates, read by FastAPI through read-only SQL. FastAPI runs scikit-learn model inference and serves read-only public GET APIs to the React frontend on GitHub Pages, with a last-known-good snapshot. Separate path: RPT task 14 starts the GitHub Actions Persist workflow, which calls the authenticated persist endpoint with a service key, the only path that writes to Neon PostgreSQL. Dashed Gold Snapshot: not active.</desc>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#7d8590"/></marker></defs>
+<rect x="8" y="24" width="124" height="246" rx="10" fill="#0d1117" stroke="#3d444d" stroke-width="1.2"/><text x="18" y="40" font-size="11.5" font-weight="600" letter-spacing=".4" fill="#9198a1">DATABRICKS</text>
+<rect x="282" y="24" width="170" height="246" rx="10" fill="#0d1117" stroke="#3d444d" stroke-width="1.2"/><text x="292" y="40" font-size="11.5" font-weight="600" letter-spacing=".4" fill="#9198a1">FASTAPI · SCIKIT-LEARN</text>
+<polyline points="124,75 143,75" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="272,75 291,75" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="124,155 291,155" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="124,235 291,235" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="367,128 367,103" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="367,182 367,207" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="442,75 475,75" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="496,102 444,212" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="442,240 475,240" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#a)"/>
+<polyline points="70,262 70,284 552,284 552,269" fill="none" stroke="#7d8590" stroke-width="1.5" stroke-dasharray="5 4" stroke-linejoin="round" marker-end="url(#a)"/>
+<rect x="16" y="48" width="108" height="54" rx="7" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
+<text x="70.0" y="72.0" text-anchor="middle" font-size="16" font-weight="600" fill="#f0f6fc">Task 14 RPT</text>
+<text x="70.0" y="90.0" text-anchor="middle" font-size="13" font-weight="400" fill="#9198a1">after Gold</text>
+<rect x="16" y="128" width="108" height="54" rx="7" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
+<text x="70.0" y="152.0" text-anchor="middle" font-size="16" font-weight="600" fill="#f0f6fc">Scoring</text>
+<text x="70.0" y="170.0" text-anchor="middle" font-size="13" font-weight="400" fill="#9198a1">feature input</text>
+<rect x="16" y="208" width="108" height="54" rx="7" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
+<text x="70.0" y="232.0" text-anchor="middle" font-size="16" font-weight="600" fill="#f0f6fc">Gold</text>
+<text x="70.0" y="250.0" text-anchor="middle" font-size="13" font-weight="400" fill="#9198a1">aggregates</text>
+<rect x="144" y="48" width="128" height="54" rx="7" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
+<text x="208.0" y="72.0" text-anchor="middle" font-size="16" font-weight="600" fill="#f0f6fc">GitHub Actions</text>
+<text x="208.0" y="90.0" text-anchor="middle" font-size="13" font-weight="400" fill="#9198a1">Persist workflow</text>
+<rect x="292" y="48" width="150" height="54" rx="7" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
+<text x="367.0" y="72.0" text-anchor="middle" font-size="16" font-weight="600" fill="#f0f6fc">Persist</text>
+<text x="367.0" y="90.0" text-anchor="middle" font-size="13" font-weight="400" fill="#9198a1">authenticated</text>
+<rect x="292" y="128" width="150" height="54" rx="7" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
+<text x="367.0" y="160.0" text-anchor="middle" font-size="16" font-weight="600" fill="#f0f6fc">Model inference</text>
+<rect x="292" y="208" width="150" height="54" rx="7" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
+<text x="367.0" y="232.0" text-anchor="middle" font-size="16" font-weight="600" fill="#f0f6fc">Public API</text>
+<text x="367.0" y="250.0" text-anchor="middle" font-size="13" font-weight="400" fill="#9198a1">GET · read-only</text>
+<rect x="476" y="48" width="152" height="54" rx="7" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
+<text x="552.0" y="72.0" text-anchor="middle" font-size="16" font-weight="600" fill="#f0f6fc">PostgreSQL</text>
+<text x="552.0" y="90.0" text-anchor="middle" font-size="13" font-weight="400" fill="#9198a1">Neon · history</text>
+<rect x="476" y="202" width="152" height="66" rx="7" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
+<text x="552.0" y="224.0" text-anchor="middle" font-size="16" font-weight="600" fill="#f0f6fc">Frontend</text>
+<text x="552.0" y="242.0" text-anchor="middle" font-size="13" font-weight="400" fill="#9198a1">React · Leaflet</text>
+<text x="552.0" y="258.0" text-anchor="middle" font-size="13" font-weight="400" fill="#9198a1">Pages · LKG snapshot</text>
+<circle cx="134" cy="75" r="9" fill="#4493f8"/><text x="134" y="79" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0d1117">2</text>
+<circle cx="281" cy="75" r="9" fill="#4493f8"/><text x="281" y="79" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0d1117">3</text>
+<circle cx="208" cy="155" r="9" fill="#4493f8"/><text x="208" y="159" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0d1117">1</text>
+<circle cx="208" cy="235" r="9" fill="#4493f8"/><text x="208" y="239" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0d1117">1</text>
+<text x="311" y="279" text-anchor="middle" font-size="12" font-style="italic" fill="#9198a1">Gold Snapshot</text>
+<circle cx="21" cy="308" r="9" fill="#4493f8"/><text x="21" y="312" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0d1117">1</text>
+<text x="36" y="312" font-size="12" fill="#9198a1">SQL read-only</text>
+<circle cx="147" cy="308" r="9" fill="#4493f8"/><text x="147" y="312" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0d1117">2</text>
+<text x="162" y="312" font-size="12" fill="#9198a1">workflow_dispatch</text>
+<circle cx="298" cy="308" r="9" fill="#4493f8"/><text x="298" y="312" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0d1117">3</text>
+<text x="313" y="312" font-size="12" fill="#9198a1">service key</text>
+<line x1="402" y1="308" x2="424" y2="308" stroke="#7d8590" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="430" y="312" font-size="12" fill="#9198a1">not active</text>
+</svg>

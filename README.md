@@ -82,32 +82,14 @@ I due repository hanno cicli di sviluppo e versionamento indipendenti.
 
 ## Architettura
 
-```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 40, "padding": 6}}}%%
-flowchart TB
-    T14["Task 14 RPT<br/>dopo il refresh Gold"]
-    SCO[("Input di scoring<br/>Databricks")]
-    GHA["Workflow Persist<br/>GitHub Actions"]
-    INF["FastAPI<br/>inference sklearn"]
-    PST["FastAPI<br/>persist autenticato"]
-    NEON[("Neon PostgreSQL<br/>storico")]
-    GOLD[("Gold<br/>Databricks")]
-    PUB["FastAPI<br/>API pubbliche"]
-    LKG["Snapshot<br/>last-known-good"]
-    UI["Frontend Pages<br/>React · Leaflet"]
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture/rmi-architecture-it-dark.svg">
+  <img src="docs/images/architecture/rmi-architecture-it-light.svg" width="640" alt="Architettura RMI: Databricks, GitHub Actions, FastAPI e scikit-learn, model inference, API pubbliche read-only, persist autenticato, PostgreSQL e frontend">
+</picture>
+</p>
 
-    T14 -- workflow_dispatch --> GHA
-    SCO -- "SQL read-only" --> INF
-    GHA -- "chiave di servizio" --> PST
-    INF --> PST
-    PST -- "scrittura idempotente" --> NEON
-    INF -- "sola lettura" --> PUB
-    NEON --> PUB
-    GOLD -- "SQL read-only" --> PUB
-    PUB -- GET --> UI
-    LKG --> UI
-    GOLD -. "Gold Snapshot<br/>non attivo" .-> UI
-```
+Diagramma dettagliato dei componenti e dei flussi: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#diagramma-dettagliato).
 
 La linea tratteggiata indica il Gold Snapshot, preparato ma non attivo; n8n su OCI, anch'esso
 non operativo, non è rappresentato. Quattro flussi restano separati:
