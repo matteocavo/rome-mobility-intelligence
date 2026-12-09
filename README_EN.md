@@ -81,32 +81,14 @@ repositories have independent development and versioning cycles.
 
 ## Architecture
 
-```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 40, "padding": 6}}}%%
-flowchart TB
-    T14["Task 14 RPT<br/>after the Gold refresh"]
-    SCO[("Scoring input<br/>Databricks")]
-    GHA["Workflow Persist<br/>GitHub Actions"]
-    INF["FastAPI<br/>sklearn inference"]
-    PST["FastAPI<br/>authenticated persist"]
-    NEON[("Neon PostgreSQL<br/>history")]
-    GOLD[("Gold<br/>Databricks")]
-    PUB["FastAPI<br/>public APIs"]
-    LKG["Snapshot<br/>last-known-good"]
-    UI["Frontend Pages<br/>React · Leaflet"]
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture/rmi-architecture-en-dark.svg">
+  <img src="docs/images/architecture/rmi-architecture-en-light.svg" width="640" alt="RMI architecture: Databricks, GitHub Actions, FastAPI and scikit-learn, model inference, read-only public API, authenticated persist, PostgreSQL and frontend">
+</picture>
+</p>
 
-    T14 -- workflow_dispatch --> GHA
-    SCO -- "read-only SQL" --> INF
-    GHA -- "service key" --> PST
-    INF --> PST
-    PST -- "idempotent write" --> NEON
-    INF -- "read-only" --> PUB
-    NEON --> PUB
-    GOLD -- "read-only SQL" --> PUB
-    PUB -- GET --> UI
-    LKG --> UI
-    GOLD -. "Gold Snapshot<br/>not active" .-> UI
-```
+Detailed component and flow diagram: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#detailed-diagram-english).
 
 The dashed line marks the Gold Snapshot, prepared but not active; n8n on OCI, also not
 operational, is not shown. Four flows stay separate:

@@ -153,3 +153,67 @@ PR per Python 3.11 e 3.12, senza credenziali Databricks. I test coprono contratt
 budget, preprocessing, purging, soglia, isolamento del TEST, endpoint e persistenza/ricaricamento
 in un nuovo processo. Mypy è rinviato: le verifiche usano ruff e test funzionali per evitare
 override rumorosi delle API pandas/sklearn; non viene dichiarata copertura statica completa.
+
+## Diagramma dettagliato
+
+Il README mostra una sintesi compatta dell'architettura; questo diagramma conserva i singoli
+componenti e flussi. La linea tratteggiata indica il Gold Snapshot, preparato ma non attivo.
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 40, "padding": 6}}}%%
+flowchart TB
+    T14["Task 14 RPT<br/>dopo il refresh Gold"]
+    SCO[("Input di scoring<br/>Databricks")]
+    GHA["Workflow Persist<br/>GitHub Actions"]
+    INF["FastAPI<br/>inference sklearn"]
+    PST["FastAPI<br/>persist autenticato"]
+    NEON[("Neon PostgreSQL<br/>storico")]
+    GOLD[("Gold<br/>Databricks")]
+    PUB["FastAPI<br/>API pubbliche"]
+    LKG["Snapshot<br/>last-known-good"]
+    UI["Frontend Pages<br/>React · Leaflet"]
+
+    T14 -- workflow_dispatch --> GHA
+    SCO -- "SQL read-only" --> INF
+    GHA -- "chiave di servizio" --> PST
+    INF --> PST
+    PST -- "scrittura idempotente" --> NEON
+    INF -- "sola lettura" --> PUB
+    NEON --> PUB
+    GOLD -- "SQL read-only" --> PUB
+    PUB -- GET --> UI
+    LKG --> UI
+    GOLD -. "Gold Snapshot<br/>non attivo" .-> UI
+```
+
+## Detailed diagram (English)
+
+The README shows a compact architecture overview; this diagram keeps the individual components
+and flows. The dashed line marks the Gold Snapshot, prepared but not active.
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 40, "padding": 6}}}%%
+flowchart TB
+    T14["Task 14 RPT<br/>after the Gold refresh"]
+    SCO[("Scoring input<br/>Databricks")]
+    GHA["Workflow Persist<br/>GitHub Actions"]
+    INF["FastAPI<br/>sklearn inference"]
+    PST["FastAPI<br/>authenticated persist"]
+    NEON[("Neon PostgreSQL<br/>history")]
+    GOLD[("Gold<br/>Databricks")]
+    PUB["FastAPI<br/>public APIs"]
+    LKG["Snapshot<br/>last-known-good"]
+    UI["Frontend Pages<br/>React · Leaflet"]
+
+    T14 -- workflow_dispatch --> GHA
+    SCO -- "read-only SQL" --> INF
+    GHA -- "service key" --> PST
+    INF --> PST
+    PST -- "idempotent write" --> NEON
+    INF -- "read-only" --> PUB
+    NEON --> PUB
+    GOLD -- "read-only SQL" --> PUB
+    PUB -- GET --> UI
+    LKG --> UI
+    GOLD -. "Gold Snapshot<br/>not active" .-> UI
+```

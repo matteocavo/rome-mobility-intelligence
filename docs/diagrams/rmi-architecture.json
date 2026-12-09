@@ -1,0 +1,366 @@
+{
+  "name": "rmi-architecture",
+  "size": [
+    640,
+    322
+  ],
+  "title": {
+    "it": "Architettura RMI (sintesi)",
+    "en": "RMI architecture (overview)"
+  },
+  "desc": {
+    "it": "Databricks fornisce input di scoring e aggregati Gold, letti da FastAPI con SQL read-only. FastAPI esegue la model inference scikit-learn ed espone API pubbliche GET in sola lettura al frontend React su GitHub Pages, con snapshot last-known-good. Percorso separato: il task 14 RPT avvia il workflow Persist di GitHub Actions, che chiama con chiave di servizio il persist autenticato, unico percorso che scrive su Neon PostgreSQL. Gold Snapshot tratteggiato: non attivo.",
+    "en": "Databricks provides scoring input and Gold aggregates, read by FastAPI through read-only SQL. FastAPI runs scikit-learn model inference and serves read-only public GET APIs to the React frontend on GitHub Pages, with a last-known-good snapshot. Separate path: RPT task 14 starts the GitHub Actions Persist workflow, which calls the authenticated persist endpoint with a service key, the only path that writes to Neon PostgreSQL. Dashed Gold Snapshot: not active."
+  },
+  "panels": [
+    {
+      "box": [
+        8,
+        24,
+        124,
+        246
+      ],
+      "label": "Databricks"
+    },
+    {
+      "box": [
+        282,
+        24,
+        170,
+        246
+      ],
+      "label": "FastAPI · scikit-learn"
+    }
+  ],
+  "nodes": [
+    {
+      "box": [
+        16,
+        48,
+        108,
+        54
+      ],
+      "title": "Task 14 RPT",
+      "sub": [
+        {
+          "it": "dopo Gold",
+          "en": "after Gold"
+        }
+      ]
+    },
+    {
+      "box": [
+        16,
+        128,
+        108,
+        54
+      ],
+      "title": "Scoring",
+      "sub": [
+        {
+          "it": "input feature",
+          "en": "feature input"
+        }
+      ]
+    },
+    {
+      "box": [
+        16,
+        208,
+        108,
+        54
+      ],
+      "title": "Gold",
+      "sub": [
+        {
+          "it": "aggregati",
+          "en": "aggregates"
+        }
+      ]
+    },
+    {
+      "box": [
+        144,
+        48,
+        128,
+        54
+      ],
+      "title": "GitHub Actions",
+      "sub": [
+        {
+          "it": "workflow Persist",
+          "en": "Persist workflow"
+        }
+      ]
+    },
+    {
+      "box": [
+        292,
+        48,
+        150,
+        54
+      ],
+      "title": "Persist",
+      "sub": [
+        {
+          "it": "autenticato",
+          "en": "authenticated"
+        }
+      ]
+    },
+    {
+      "box": [
+        292,
+        128,
+        150,
+        54
+      ],
+      "title": "Model inference",
+      "sub": []
+    },
+    {
+      "box": [
+        292,
+        208,
+        150,
+        54
+      ],
+      "title": {
+        "it": "API pubbliche",
+        "en": "Public API"
+      },
+      "sub": [
+        "GET · read-only"
+      ]
+    },
+    {
+      "box": [
+        476,
+        48,
+        152,
+        54
+      ],
+      "title": "PostgreSQL",
+      "sub": [
+        {
+          "it": "Neon · storico",
+          "en": "Neon · history"
+        }
+      ]
+    },
+    {
+      "box": [
+        476,
+        202,
+        152,
+        66
+      ],
+      "title": "Frontend",
+      "sub": [
+        "React · Leaflet",
+        {
+          "it": "Pages · snapshot LKG",
+          "en": "Pages · LKG snapshot"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "pts": [
+        [
+          124,
+          75
+        ],
+        [
+          143,
+          75
+        ]
+      ]
+    },
+    {
+      "pts": [
+        [
+          272,
+          75
+        ],
+        [
+          291,
+          75
+        ]
+      ]
+    },
+    {
+      "pts": [
+        [
+          124,
+          155
+        ],
+        [
+          291,
+          155
+        ]
+      ]
+    },
+    {
+      "pts": [
+        [
+          124,
+          235
+        ],
+        [
+          291,
+          235
+        ]
+      ]
+    },
+    {
+      "pts": [
+        [
+          367,
+          128
+        ],
+        [
+          367,
+          103
+        ]
+      ]
+    },
+    {
+      "pts": [
+        [
+          367,
+          182
+        ],
+        [
+          367,
+          207
+        ]
+      ]
+    },
+    {
+      "pts": [
+        [
+          442,
+          75
+        ],
+        [
+          475,
+          75
+        ]
+      ]
+    },
+    {
+      "pts": [
+        [
+          496,
+          102
+        ],
+        [
+          444,
+          212
+        ]
+      ]
+    },
+    {
+      "pts": [
+        [
+          442,
+          240
+        ],
+        [
+          475,
+          240
+        ]
+      ]
+    },
+    {
+      "pts": [
+        [
+          70,
+          262
+        ],
+        [
+          70,
+          284
+        ],
+        [
+          552,
+          284
+        ],
+        [
+          552,
+          269
+        ]
+      ],
+      "dashed": true
+    }
+  ],
+  "badges": [
+    {
+      "n": "2",
+      "at": [
+        134,
+        75
+      ]
+    },
+    {
+      "n": "3",
+      "at": [
+        281,
+        75
+      ]
+    },
+    {
+      "n": "1",
+      "at": [
+        208,
+        155
+      ]
+    },
+    {
+      "n": "1",
+      "at": [
+        208,
+        235
+      ]
+    }
+  ],
+  "labels": [
+    {
+      "text": "Gold Snapshot",
+      "at": [
+        311,
+        279
+      ],
+      "style": "italic"
+    }
+  ],
+  "legend_at": [
+    12,
+    312
+  ],
+  "legend": [
+    {
+      "n": "1",
+      "text": "SQL read-only"
+    },
+    {
+      "n": "2",
+      "text": "workflow_dispatch"
+    },
+    {
+      "n": "3",
+      "text": {
+        "it": "chiave di servizio",
+        "en": "service key"
+      }
+    },
+    {
+      "text": {
+        "it": "non attivo",
+        "en": "not active"
+      }
+    }
+  ]
+}
