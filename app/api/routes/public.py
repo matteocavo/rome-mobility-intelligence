@@ -21,11 +21,31 @@ from app.services.public_summary import NetworkSummary
 router = APIRouter(prefix="/public", tags=["Public persisted data"])
 
 
-def _validated(request: Request, schema):
+# `cache=only` marks an automatic client re-read on the current-population routes:
+# served from memory or the retained snapshot, never a new refresh. It is outside the
+# filter/page schema, so retained-snapshot and pagination rules are unchanged. Older
+# backends reject it with 422, which the client treats as final (fail-safe).
+CACHE_ONLY = "cache"
+
+
+def _cache_only(request: Request) -> bool:
+    values = request.query_params.getlist(CACHE_ONLY)
+    if not values:
+        return False
+    if values != ["only"]:
+        raise HTTPException(422, "Public query schema is invalid")
+    return True
+
+
+def _validated(request: Request, schema, *, cache_param=False):
     if any(len(request.query_params.getlist(k)) != 1 for k in request.query_params):
         raise HTTPException(422, "Duplicate query parameters are not supported")
+    params = dict(request.query_params)
+    if cache_param:
+        _cache_only(request)
+        params.pop(CACHE_ONLY, None)
     try:
-        return schema.model_validate(dict(request.query_params))
+        return schema.model_validate(params)
     except ValidationError:
         raise HTTPException(422, "Public query schema is invalid") from None
 
@@ -34,8 +54,16 @@ def parameters(request: Request) -> PageQuery:
     return _validated(request, PageQuery)
 
 
+def current_parameters(request: Request) -> PageQuery:
+    return _validated(request, PageQuery, cache_param=True)
+
+
 def aggregate_parameters(request: Request) -> AggregateQuery:
     return _validated(request, AggregateQuery)
+
+
+def current_aggregate_parameters(request: Request) -> AggregateQuery:
+    return _validated(request, AggregateQuery, cache_param=True)
 
 
 def no_parameters(request: Request):
@@ -43,13 +71,46 @@ def no_parameters(request: Request):
         raise HTTPException(422, "Query parameters are not supported")
 
 
-def network_read(request):
+def network_parameters(request: Request) -> bool:
+    if any(key != CACHE_ONLY for key in request.query_params):
+        raise HTTPException(422, "Query parameters are not supported")
+    return _cache_only(request)
+
+
+RETRY_AFTER_MAX_SECONDS = 150
+
+
+def _retry_headers(service):
+    """Retry-After only from the current-population service's own state.
+
+    Anything other than a whole number of seconds within bounds is dropped, so a
+    missing or malformed value never reaches the browser.
+    """
+    probe = getattr(service, "retry_after", None)
     try:
-        return request.app.state.public_population.summary()
-    except QueryTimeoutError:
-        raise HTTPException(504, "Current scoring summary timeout") from None
+        value = probe() if callable(probe) else None
     except Exception:
-        raise HTTPException(503, "Current scoring summary temporarily unavailable") from None
+        return None
+    if type(value) is not int or not 1 <= value <= RETRY_AFTER_MAX_SECONDS:
+        return None
+    return {"Retry-After": str(value)}
+
+
+def network_read(request, cache_only=False):
+    service = None
+    try:
+        service = request.app.state.public_population
+        return service.summary(cache_only) if cache_only else service.summary()
+    except QueryTimeoutError:
+        raise HTTPException(
+            504, "Current scoring summary timeout", headers=_retry_headers(service)
+        ) from None
+    except Exception:
+        raise HTTPException(
+            503,
+            "Current scoring summary temporarily unavailable",
+            headers=_retry_headers(service),
+        ) from None
 
 
 @router.get("/status", response_model=NetworkSummary, dependencies=[Depends(no_parameters)])
@@ -57,14 +118,14 @@ def status(request: Request):
     return network_read(request)
 
 
-@router.get("/summary", response_model=NetworkSummary, dependencies=[Depends(no_parameters)])
-def summary(request: Request):
-    return network_read(request)
+@router.get("/summary", response_model=NetworkSummary)
+def summary(request: Request, cache_only: Annotated[bool, Depends(network_parameters)]):
+    return network_read(request, cache_only)
 
 
 @router.get("/predictions/current", response_model=PredictionPage)
-def current(request: Request, query: Annotated[PageQuery, Depends(parameters)]):
-    return page_read(request, "current", query)
+def current(request: Request, query: Annotated[PageQuery, Depends(current_parameters)]):
+    return page_read(request, "current", query, cache_only=_cache_only(request))
 
 
 @router.get("/predictions/history", response_model=PredictionPage)
@@ -74,9 +135,9 @@ def history(request: Request, query: Annotated[PageQuery, Depends(parameters)]):
 
 @router.get("/predictions/current/aggregate", response_model=PredictionAggregate)
 def current_aggregate(
-    request: Request, query: Annotated[AggregateQuery, Depends(aggregate_parameters)]
+    request: Request, query: Annotated[AggregateQuery, Depends(current_aggregate_parameters)]
 ):
-    return page_read(request, "current", query, "aggregate")
+    return page_read(request, "current", query, "aggregate", cache_only=_cache_only(request))
 
 
 @router.get("/predictions/history/aggregate", response_model=PredictionAggregate)
@@ -86,20 +147,27 @@ def history_aggregate(
     return page_read(request, "history", query, "aggregate")
 
 
-def page_read(request, kind, query, operation="page"):
+def page_read(request, kind, query, operation="page", cache_only=False):
+    service = None
+
+    def retry():
+        # History keeps its own short read slot and client-side pause: no Retry-After.
+        return _retry_headers(service) if kind == "current" else None
+
     try:
         service = (
             request.app.state.public_population
             if kind == "current"
             else request.app.state.public_history
         )
-        return getattr(service, operation)(query)
+        method = getattr(service, operation)
+        return method(query, cache_only=True) if cache_only else method(query)
     except (DatabaseTimeout, QueryTimeoutError):
-        raise HTTPException(504, "Public data query timeout") from None
+        raise HTTPException(504, "Public data query timeout", headers=retry()) from None
     except ValueError:
         raise HTTPException(422, "Public query or source contract is invalid") from None
     except Exception:
-        raise HTTPException(503, "Public data temporarily unavailable") from None
+        raise HTTPException(503, "Public data temporarily unavailable", headers=retry()) from None
 
 
 @router.get("/routes", response_model=RouteCatalog, dependencies=[Depends(no_parameters)])

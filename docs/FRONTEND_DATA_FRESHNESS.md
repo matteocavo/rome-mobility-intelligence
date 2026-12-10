@@ -76,6 +76,42 @@ backend fallback is bounded by source age of 24 hours. The bundled LKG remains a
 labelled historical fallback under the pre-existing policy. No TTL changes LIVE,
 DELAYED, the 4h30 UI boundary or the two-hour persistence admission policy.
 
+## Recovery of the current-population reads
+
+Each scoring read (`/public/summary`, `/public/predictions/current`) gets at most one
+retry, never a loop:
+
+- 503/504: the backend's `Retry-After` (whole seconds) is honoured up to the 60 s
+  budget. A larger value ends the read at once, without waiting or retrying. A missing
+  or invalid header waits 31 s, which outlasts the backend's 30 s failure cooldown.
+- Browser timeout (135 s): wait 30 s, then re-read once.
+- Both re-reads add `cache=only`: the backend answers from memory or its retained
+  snapshot and never starts a refresh, so an automatic retry cannot cause a warehouse
+  query (a plain re-read could, once the first build has ended and the cooldown or the
+  cache has expired). Cache-only re-reads time out after 15 s. A backend without this
+  path rejects the parameter with 422, which ends the read.
+- When the summary was recovered this way, the reads that depend on it in the same
+  load (current page, network and filtered aggregates) are also sent with `cache=only`
+  and are not retried, so they cannot start the build the recovery avoided. The page
+  still checks that summary and rows share source watermark and generation time.
+  Organic loads, where the summary was read normally, are unchanged.
+- Gateway 502: one plain re-read after 10 s (pre-existing behaviour, kept). A 502 does
+  not prove that the request never reached the application, so this re-read is the
+  one exception to the cache-only guarantee. History keeps its single 1.5 s re-read and
+  ignores `Retry-After`.
+- 429, network errors and cancellation are not retried. Unmounting the page cancels
+  the request and any pending wait. A language change or section navigation does not.
+
+Nominal maximum per read: 135 s + 60 s + 15 s = 210 s (gateway path 135 + 10 + 45 s).
+The live load reads summary, then current, so 420 s at most; in practice current is a
+cache hit after a successful summary. No timeout was raised.
+
+The backend sends `Retry-After` only on the current-population routes, derived from
+its existing 30 s cooldown and 150 s refresh budget (values unchanged), and exposes it
+through CORS. The page keeps the last failure as a fixed label (`timeout`, `network`,
+`unavailable`, `dependency_timeout`, `gateway`, `rate_limited`, `inconsistent`, ...)
+in `data-last-failure`, without bodies, headers or network details.
+
 ## Last-known-good snapshot refresh
 
 The manual `refresh-snapshot.yml` workflow starts only from `main`, keeps the validated

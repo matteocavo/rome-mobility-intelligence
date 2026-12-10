@@ -3,6 +3,7 @@
 import hashlib
 import heapq
 import logging
+import math
 import time
 from bisect import bisect_right
 from collections import namedtuple
@@ -30,6 +31,9 @@ from app.services.public_summary import NetworkSummary, RouteRisk
 PublicRow = namedtuple("PublicRow", PublicPrediction.model_fields)
 RetainedSnapshot = namedtuple("RetainedSnapshot", "rows summary expires")
 logger = logging.getLogger(__name__)
+# Existing serving limits, named so Retry-After derives from them (values unchanged).
+REFRESH_BUDGET_SECONDS = 150
+FAILURE_COOLDOWN_SECONDS = 30
 
 
 def row_matcher(query):
@@ -64,6 +68,7 @@ class PublicPopulation:
         self.repository, self.model_getter, self.geography = repository, model_getter, geography
         self.test_mode = test_mode
         self._lock, self._expires, self._failed_until = Lock(), 0, 0
+        self._refresh_started = None
         self._rows, self._summary = [], None
         self._snapshot = None
         self._retained_cache = None
@@ -94,11 +99,17 @@ class PublicPopulation:
             "snapshot_state": "retained" if isinstance(snapshot, RetainedSnapshot) else "available"
         }
 
-    def _ensure(self):
+    def _ensure(self, cache_only=False):
         cached = self._snapshot
         if cached is not None and time.monotonic() < min(self._expires, cached[2]):
             return cached
-        if time.monotonic() < self._failed_until or not self._lock.acquire(blocking=False):
+        # cache_only: an automatic client re-read. It may return the in-memory cache or
+        # the retained snapshot, but never starts a refresh, so it cannot cause a query.
+        if (
+            cache_only
+            or time.monotonic() < self._failed_until
+            or not self._lock.acquire(blocking=False)
+        ):
             retained = self._retained(cached)
             if retained is not None:
                 return retained
@@ -107,6 +118,7 @@ class PublicPopulation:
             cached = self._snapshot
             if cached is not None and time.monotonic() < min(self._expires, cached[2]):
                 return cached
+            self._refresh_started = time.monotonic()
             model = self.model_getter()
             if model is None or (model.metadata.synthetic and not self.test_mode):
                 raise DataAccessError("Operational model unavailable")
@@ -241,7 +253,7 @@ class PublicPopulation:
                     )
                 )
             delays = pd.to_numeric(frame.current_arrival_delay_seconds, errors="coerce").dropna()
-            if not np.isfinite(delays).all() or time.monotonic() - started > 150:
+            if not np.isfinite(delays).all() or time.monotonic() - started > REFRESH_BUDGET_SECONDS:
                 raise DataAccessError("Current population budget exceeded")
             total = len(result)
             major = sum(item.predicted_major_delay for item, _ in result)
@@ -312,16 +324,32 @@ class PublicPopulation:
             return self._snapshot
         except Exception:
             log_memory("failed")
-            self._failed_until = time.monotonic() + 30
+            self._failed_until = time.monotonic() + FAILURE_COOLDOWN_SECONDS
             retained = self._retained(cached)
             if retained is not None:
                 return retained
             raise
         finally:
+            self._refresh_started = None
             self._lock.release()
 
-    def summary(self):
-        snapshot = self._ensure()
+    def retry_after(self):
+        """Whole seconds until a read can succeed without a new refresh, or None.
+
+        Derived only from the existing cooldown and refresh budget: it never
+        schedules work, and a None means the client should not be told to wait.
+        """
+        now = time.monotonic()
+        if now < self._failed_until:
+            return max(1, min(FAILURE_COOLDOWN_SECONDS, math.ceil(self._failed_until - now)))
+        started = self._refresh_started
+        if started is not None and self._lock.locked():
+            remaining = REFRESH_BUDGET_SECONDS - (now - started)
+            return max(1, min(REFRESH_BUDGET_SECONDS, math.ceil(remaining)))
+        return None
+
+    def summary(self, cache_only=False):
+        snapshot = self._ensure(cache_only)
         summary = snapshot[1]
         return summary.model_copy(
             update={
@@ -345,8 +373,8 @@ class PublicPopulation:
         ):
             raise DataAccessError("Route mode metadata unavailable")
 
-    def aggregate(self, query):
-        snapshot = self._ensure()
+    def aggregate(self, query, cache_only=False):
+        snapshot = self._ensure(cache_only)
         if isinstance(snapshot, RetainedSnapshot):
             raise DataAccessError("Retained aggregates unavailable")
         rows, summary, _ = snapshot
@@ -379,8 +407,8 @@ class PublicPopulation:
             query_generated_at=datetime.now(timezone.utc),
         )
 
-    def page(self, query):
-        snapshot = self._ensure()
+    def page(self, query, cache_only=False):
+        snapshot = self._ensure(cache_only)
         if isinstance(snapshot, RetainedSnapshot):
             if query.model_dump() != PageQuery().model_dump():
                 raise DataAccessError("Retained snapshot supports only the default first page")
