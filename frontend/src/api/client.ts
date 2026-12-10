@@ -9,15 +9,34 @@ if (configuredOrigin.replace(/\/$/, '') !== APPROVED_ORIGIN) throw new Error('In
 const BASE_URL = import.meta.env?.DEV ? '' : APPROVED_ORIGIN;
 const ROUTES = new Set(['/public/analytics/observed','/public/route-map', '/public/routes', '/public/status', '/public/summary', '/public/predictions/current', '/public/predictions/history', '/public/predictions/current/aggregate', '/public/predictions/history/aggregate']);
 const MAX_RESPONSE_BYTES = 256000;
+// Sanitized failure classes: fixed labels only, never bodies, URLs or network messages.
+export type PublicFailure = 'timeout' | 'network' | 'aborted' | 'rate_limited' | 'gateway' |
+  'unavailable' | 'dependency_timeout' | 'http_error' | 'invalid_response' | 'query' | 'inconsistent';
 export class PublicApiError extends Error {
-  constructor(readonly kind: 'unavailable' | 'response' | 'query', readonly transient = false) { super(kind); }
+  constructor(readonly kind: 'unavailable' | 'response' | 'query', readonly transient = false,
+    readonly failure: PublicFailure = kind === 'query' ? 'query' : kind === 'response' ? 'invalid_response' : 'unavailable',
+    readonly retryAfterMs: number | null = null) { super(kind); }
 }
-// Coalesce identical reads across widgets. No retry loop: one bounded SQL refresh
-// may outlive a short browser timeout, so never launch another automatically.
+// cacheOnly: the read follows an automatic cache-only recovery. It is sent with
+// `cache=only` from the start and never retried, so the reads that depend on a
+// recovered summary (current page, aggregates) cannot start a new build either.
+export interface ReadOptions { signal?: AbortSignal; cacheOnly?: boolean }
+const CACHE_ONLY_PATHS = new Set(['/public/summary', '/public/predictions/current', '/public/predictions/current/aggregate']);
+// Responses obtained through a cache-only read (recovery or dependent read).
+const cacheOnlyResults = new WeakSet<object>();
+export const isCacheOnlyResult = (value: unknown) => typeof value === 'object' && value !== null && cacheOnlyResults.has(value);
+// Coalesce identical reads across widgets. A caller-owned signal opts out, so
+// cancelling one caller never cancels a read shared with another widget.
 const inFlight = new Map<string, Promise<any>>();
 export function publicGet(path: string, query = new URLSearchParams(),
-  progress?: (message: string, seconds: number) => void, noRetry = false): Promise<any> {
+  progress?: (message: string, seconds: number) => void, noRetry = false, options: ReadOptions = {}): Promise<any> {
+  if (options.cacheOnly) {
+    if (!CACHE_ONLY_PATHS.has(path)) return Promise.reject(new PublicApiError('query'));
+    const cacheQuery = new URLSearchParams(query); cacheQuery.set('cache', 'only');
+    return readWithSingleRetry(path, cacheQuery, progress, true, options.signal, CACHE_ONLY_TIMEOUT_MS);
+  }
   const key = path + '?' + query.toString();
+  if (options.signal) return readWithSingleRetry(path, query, progress, noRetry, options.signal);
   const existing = inFlight.get(key);
   if (existing) return existing;
   const request = readWithSingleRetry(path, query, progress, noRetry).finally(() => inFlight.delete(key));
@@ -25,41 +44,102 @@ export function publicGet(path: string, query = new URLSearchParams(),
   return request;
 }
 
-// One delayed retry, only for a gateway-transient 502/503/504 while the Free
-// instance spins up, and only on the two scoring-owned routes. 429 and network
-// errors/timeouts are never retried: a timed-out refresh may still be running.
-const RETRY_DELAY_MS = 10000;
-const HISTORY_RETRY_DELAY_MS = 1500;
-const RETRY_PATHS = new Set(['/public/summary', '/public/predictions/current', '/public/predictions/history', '/public/predictions/history/aggregate']);
+// At most one retry per read, never a loop. Nominal worst case for one read:
+// 135 s first attempt + 60 s wait + 15 s cache-only re-read = 210 s (502 path:
+// 135 + 10 + 45 = 190 s). The live load reads summary, then current: 420 s at most.
+// - Scoring routes (summary/current), 503/504: wait for the backend's Retry-After
+//   (whole seconds). Above the 60 s budget the read ends at once, without retry.
+//   Missing or invalid header: 31 s, which outlasts the backend's 30 s cooldown.
+// - Scoring routes, browser timeout: the backend may still be building. Wait 30 s.
+// - Both re-reads are cache-only (`cache=only`): the backend answers from memory or
+//   its retained snapshot and never starts a refresh, so an automatic retry cannot
+//   cause a warehouse query. A backend without this path rejects it (422): final.
+// - Scoring routes, gateway 502: one plain re-read after 10 s (pre-existing
+//   behaviour, kept). A 502 does not prove the request never reached the app, so
+//   this re-read is the one exception to the cache-only guarantee.
+// - History routes: unchanged, one plain re-read after 1.5 s on 502/503/504.
+// - 429, plain network errors and caller cancellation are never retried.
+export const GATEWAY_RETRY_DELAY_MS = 10000;
+export const BACKEND_COOLDOWN_RETRY_DELAY_MS = 31000;
+export const TIMEOUT_RETRY_DELAY_MS = 30000;
+export const HISTORY_RETRY_DELAY_MS = 1500;
+export const MAX_RETRY_WAIT_MS = 60000;
+export const CACHE_ONLY_TIMEOUT_MS = 15000;
+const HISTORY_PATHS = new Set(['/public/predictions/history', '/public/predictions/history/aggregate']);
+const SCORING_RETRY_PATHS = new Set(['/public/summary', '/public/predictions/current']);
+export function parseRetryAfter(value: string | null): number | null {
+  // Only delta-seconds; HTTP-dates, fractions, signs and zero are invalid (null).
+  // Values above the budget are kept as-is so the caller can decline them.
+  if (value === null || !/^\d{1,4}$/.test(value.trim())) return null;
+  const seconds = Number(value.trim());
+  return seconds >= 1 ? seconds * 1000 : null;
+}
+export interface RetryPlan { delay: number; cacheOnly: boolean }
+export function retryPlan(path: string, error: PublicApiError): RetryPlan | null {
+  if (HISTORY_PATHS.has(path)) return error.transient ? {delay: HISTORY_RETRY_DELAY_MS, cacheOnly: false} : null;
+  if (!SCORING_RETRY_PATHS.has(path)) return null;
+  if (error.failure === 'timeout') return {delay: TIMEOUT_RETRY_DELAY_MS, cacheOnly: true};
+  if (!error.transient) return null;
+  if (error.failure === 'gateway') return {delay: GATEWAY_RETRY_DELAY_MS, cacheOnly: false};
+  if (error.retryAfterMs === null) return {delay: BACKEND_COOLDOWN_RETRY_DELAY_MS, cacheOnly: true};
+  return error.retryAfterMs <= MAX_RETRY_WAIT_MS ? {delay: error.retryAfterMs, cacheOnly: true} : null;
+}
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new PublicApiError('unavailable', false, 'aborted')); return; }
+    const onAbort = () => { clearTimeout(timer); reject(new PublicApiError('unavailable', false, 'aborted')); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+const progressMessage = (seconds: number) => seconds < 30 ? 'Waking data service…' : 'Connecting to the latest mobility data…';
 async function readWithSingleRetry(path: string, query: URLSearchParams,
-  progress?: (message: string, seconds: number) => void, noRetry = false): Promise<any> {
-  try { return await publicRead(path, query, progress, noRetry); }
-  catch (error) {
-    if (noRetry || !(error instanceof PublicApiError) || !error.transient ||
-        !RETRY_PATHS.has(path)) throw error;
-    // History routes share a single server-side read slot: a short pause lets the
-    // colliding read finish, so 1.5 s is enough there.
-    await new Promise(resolve => setTimeout(resolve, path.includes('/history') ? HISTORY_RETRY_DELAY_MS : RETRY_DELAY_MS));
-    return publicRead(path, query, progress, true);
-  }
+  progress?: (message: string, seconds: number) => void, noRetry = false, signal?: AbortSignal,
+  firstTimeoutMs?: number): Promise<any> {
+  // One counter for the whole read (both attempts and the wait), ticking every second.
+  const started = Date.now();
+  const tick = () => { const seconds = Math.max(0, Math.floor((Date.now() - started) / 1000)); progress?.(progressMessage(seconds), seconds); };
+  tick();
+  const ticker = progress ? setInterval(tick, 1000) : undefined;
+  try {
+    try {
+      const value = await publicRead(path, query, noRetry, signal, firstTimeoutMs);
+      if (query.get('cache') === 'only' && typeof value === 'object' && value !== null) cacheOnlyResults.add(value);
+      return value;
+    } catch (error) {
+      if (noRetry || !(error instanceof PublicApiError)) throw error;
+      const plan = retryPlan(path, error);
+      if (plan === null) throw error;
+      await wait(plan.delay, signal);
+      const retryQuery = new URLSearchParams(query);
+      if (plan.cacheOnly) retryQuery.set('cache', 'only');
+      const value = await publicRead(path, retryQuery, true, signal, plan.cacheOnly ? CACHE_ONLY_TIMEOUT_MS : undefined);
+      if (plan.cacheOnly && typeof value === 'object' && value !== null) cacheOnlyResults.add(value);
+      return value;
+    }
+  } finally { if (ticker !== undefined) clearInterval(ticker); }
 }
 
-async function publicRead(path: string, query = new URLSearchParams(),
-  progress?: (message: string, seconds: number) => void, noRetry = false): Promise<any> {
+async function publicRead(path: string, query = new URLSearchParams(), noRetry = false, signal?: AbortSignal,
+  timeoutMs?: number): Promise<any> {
   if (!ROUTES.has(path)) throw new PublicApiError('query');
-  const start = Date.now();
-  const elapsed = Math.round((Date.now() - start) / 1000);
-  progress?.(elapsed < 30 ? 'Waking data service…' : 'Connecting to the latest mobility data…', elapsed);
+  if (signal?.aborted) throw new PublicApiError('unavailable', false, 'aborted');
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), noRetry ? 45000 : path.includes('/current') || path === '/public/summary' ? 135000 : 15000);
+  let timedOut = false;
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timeout = setTimeout(() => { timedOut = true; controller.abort(); },
+    timeoutMs ?? (noRetry ? 45000 : path.includes('/current') || path === '/public/summary' ? 135000 : 15000));
   try {
     const response = await fetch(`${BASE_URL}${path}${query.size ? '?' + query : ''}`, {
       method: 'GET', credentials: 'omit', redirect: 'error', signal: controller.signal,
       headers: { Accept: 'application/json' },
     });
     if (!response.ok) {
-      if (![429, 502, 503, 504].includes(response.status)) throw new PublicApiError('response');
-      if (response.status !== 429) throw new PublicApiError('unavailable', true);
+      if (response.status === 429) throw new PublicApiError('unavailable', false, 'rate_limited');
+      if (![502, 503, 504].includes(response.status)) throw new PublicApiError('response', false, 'http_error');
+      const failure = response.status === 502 ? 'gateway' : response.status === 504 ? 'dependency_timeout' : 'unavailable';
+      throw new PublicApiError('unavailable', true, failure, parseRetryAfter(response.headers.get('retry-after')));
     } else {
       if (!response.headers.get('content-type')?.includes('application/json')) throw new PublicApiError('response');
       const reader = response.body?.getReader();
@@ -79,9 +159,11 @@ async function publicRead(path: string, query = new URLSearchParams(),
   } catch (error) {
     if (error instanceof PublicApiError) throw error;
     // Fixed classification only; never expose raw body/network diagnostics.
-  } finally { clearTimeout(timeout); }
-
-  throw new PublicApiError('unavailable');
+    if (signal?.aborted) throw new PublicApiError('unavailable', false, 'aborted');
+    if (timedOut) throw new PublicApiError('unavailable', false, 'timeout');
+    if (error instanceof SyntaxError) throw new PublicApiError('unavailable', false, 'invalid_response');
+    throw new PublicApiError('unavailable', false, 'network');
+  } finally { clearTimeout(timeout); signal?.removeEventListener('abort', onAbort); }
 }
 const optionalText = (v: unknown) => typeof v === 'string' && v.length <= 512 ? v : undefined;
 const optionalNumber = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : undefined;
@@ -144,6 +226,7 @@ export function parseSummary(value: any) {
 }
 export const api = {
   getBaseUrl: () => APPROVED_ORIGIN,
+  isCacheOnly: isCacheOnlyResult,
   async getRouteMap(route:string,trip:string):Promise<[number,number][]> {
     const raw=await publicGet('/public/route-map',new URLSearchParams({route,trip}));
     if(raw.source!=='verified_static_gtfs'||raw.route_id!==route||raw.trip_id!==trip||!Array.isArray(raw.coordinates)||raw.coordinates.length>5000||!raw.coordinates.every((p:any)=>Array.isArray(p)&&p.length===2&&Number.isFinite(p[0])&&Math.abs(p[0])<=90&&Number.isFinite(p[1])&&Math.abs(p[1])<=180)) throw new PublicApiError('response');
@@ -155,14 +238,14 @@ export const api = {
       typeof r.route_id==='string' && typeof r.route_short_name==='string' && typeof r.route_long_name==='string' && Number.isInteger(r.route_type))) throw new PublicApiError('response');
     return raw.items.map((r:CatalogRoute)=>({route_id:r.route_id,route_short_name:r.route_short_name,route_long_name:r.route_long_name,route_type:r.route_type}));
   },
-  async getSummary(progress?: (message:string,seconds:number)=>void) {
-    return parseSummary(await publicGet('/public/summary',undefined,progress));
+  async getSummary(progress?: (message:string,seconds:number)=>void, options: ReadOptions = {}) {
+    return parseSummary(await publicGet('/public/summary',undefined,progress,false,options));
   },
   async getCurrentPredictions(limit = 20, _forceMock = false,
-    progress?: (message: string, seconds: number) => void, params: PageParams = {})
+    progress?: (message: string, seconds: number) => void, params: PageParams = {}, options: ReadOptions = {})
     : Promise<{data: CurrentPredictionsResponse; raw: any; summary?: any; isFallback: boolean; pagination: PageInfo}> {
     if (![10,20,50].includes(limit)) throw new PublicApiError('query');
-    const raw=await publicGet('/public/predictions/current',queryFor({page_size:limit as 10|20|50,...params}),progress);
+    const raw=await publicGet('/public/predictions/current',queryFor({page_size:limit as 10|20|50,...params}),progress,false,options);
     if(raw.snapshot_state!==undefined && !['available','retained'].includes(raw.snapshot_state))throw new PublicApiError('response');
     const page=pagination(raw);
     const predictions=parseRows({...raw,predictions:raw.items});
@@ -172,9 +255,9 @@ export const api = {
       source_age_seconds:optionalNumber(raw.source_age_seconds) ?? NaN,rows:predictions.length,predictions,
     }};
   },
-  async getCurrentAggregate(params: PageParams = {}): Promise<PredictionAggregate> {
+  async getCurrentAggregate(params: PageParams = {}, options: ReadOptions = {}): Promise<PredictionAggregate> {
     const q = queryFor(params); q.delete('page'); q.delete('page_size'); q.delete('sort');
-    return parseAggregate(await publicGet('/public/predictions/current/aggregate', q), 'current_scoring_population');
+    return parseAggregate(await publicGet('/public/predictions/current/aggregate', q, undefined, false, options), 'current_scoring_population');
   },
   async getHistoryAggregate(params: PageParams = {}): Promise<PredictionAggregate> {
     const q = queryFor(params); q.delete('page'); q.delete('page_size'); q.delete('sort');

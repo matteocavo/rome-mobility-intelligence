@@ -415,3 +415,64 @@ test('snapshot warning banner is dismissible, persists across sections, returns 
  const reloaded=await mount(bundle,api({getCurrentPredictions:async()=>{throw new Error('offline');}}),{saved});
  try { assert.ok(close()); assert.ok(shown()); } finally {await reloaded.close();}
 });
+
+test('live read records a sanitized failure class, clears it on success, and is cancelled on unmount',async()=>{
+ const timeout=Object.assign(new Error('unavailable'),{failure:'timeout'});
+ const signals=[];
+ const mock=api({getSummary:async(_progress,options)=>{signals.push(options?.signal);throw timeout;}});
+ const app=await mount(bundle,mock);
+ let closed=false;
+ try {
+  const main=()=>document.querySelector('main');
+  assert.equal(main().getAttribute('data-last-failure'),'timeout');
+  assert.ok(signals[0] instanceof window.AbortSignal || typeof signals[0]?.aborted==='boolean');
+  mock.getSummary=async()=>{throw Object.assign(new Error('x'),{failure:'<script>PRIVATE'});};
+  await app.refresh();
+  assert.equal(main().getAttribute('data-last-failure'),'invalid_response','unknown labels collapse');
+  mock.getSummary=async()=>summary(2);
+  mock.getCurrentPredictions=async()=>{throw new Error('Inconsistent current population');};
+  await app.refresh();
+  assert.equal(main().getAttribute('data-last-failure'),'inconsistent');
+  mock.getCurrentPredictions=async()=>current(2);
+  await app.refresh();
+  assert.equal(main().hasAttribute('data-last-failure'),false);
+  let liveSignal;const pending=deferred();
+  mock.getSummary=(_progress,options)=>{liveSignal=options.signal;return pending.promise;};
+  await app.refresh();
+  assert.equal(liveSignal.aborted,false);
+  await app.close();closed=true;
+  assert.equal(liveSignal.aborted,true,'unmount cancels the live read and its retry wait');
+ } finally {if(!closed)await app.close();}
+});
+
+test('language change and section navigation neither cancel nor duplicate the live read',async()=>{
+ let liveSignal;const pending=deferred();let summaryCalls=0,currentCalls=0;
+ const mock=api({getSummary:(_progress,options)=>{summaryCalls++;liveSignal=options?.signal;return pending.promise;},
+   getCurrentPredictions:async(...args)=>{currentCalls++;return current(2);}});
+ const app=await mount(bundle,mock);
+ try {
+  assert.equal(summaryCalls,1);
+  await act(async()=>{app.views.Header.setLanguage('en');});
+  await act(async()=>{app.views.Header.onNavigate('history');});
+  assert.equal(liveSignal.aborted,false,'language change keeps the read');
+  assert.equal(summaryCalls,1,'no second summary while the first is in flight');
+  await act(async()=>pending.resolve(summary(2)));
+  assert.equal(currentCalls,1);assert.equal(app.views.Header.backendOnline,true);
+ } finally {await app.close();}
+});
+
+test('after a cache-only summary recovery, current and aggregate reads stay cache-only; organic loads do not',async()=>{
+ const seen=[];
+ const recoveredSummary=summary(2);
+ const mock=api({getSummary:async()=>recoveredSummary,isCacheOnly:v=>v===recoveredSummary,
+   getCurrentPredictions:async(_l,_f,_p,_params,options)=>{seen.push(['current',options?.cacheOnly]);return current(2);},
+   getCurrentAggregate:async(_params,options)=>{seen.push(['aggregate',options?.cacheOnly]);return null;}});
+ const app=await mount(bundle,mock);
+ try {
+  assert.deepEqual(seen,[['current',true],['aggregate',true]]);
+  seen.length=0;
+  mock.getSummary=async()=>summary(2);
+  await app.refresh();
+  assert.deepEqual(seen,[['current',false],['aggregate',false]]);
+ } finally {await app.close();}
+});

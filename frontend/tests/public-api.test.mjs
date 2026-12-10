@@ -73,11 +73,13 @@ test('production adapter uses only allowlisted anonymous GETs and no private hea
 });
 test('transient 503 gets exactly one delayed retry, then fails safely; later explicit read recovers', async () => {
   const oldFetch=globalThis.fetch,oldTimer=globalThis.setTimeout;let attempts=0;const delays=[];
-  globalThis.setTimeout=(fn,ms)=>{delays.push(ms);fn();return 0;};
+  // Fire retry waits only; request timeouts (15/45/135 s) never elapse here.
+  globalThis.setTimeout=(fn,ms)=>{delays.push(ms);if(![15000,45000,135000].includes(ms))fn();return 0;};
   try {
     globalThis.fetch=async()=>{attempts++;return new Response('',{status:503});};
     await assert.rejects(publicGet('/public/predictions/current'),e=>e.kind==='unavailable');
-    assert.equal(attempts,2);assert.deepEqual(delays.filter(d=>d===10000),[10000]);
+    // Without Retry-After the wait outlasts the backend's 30 s failure cooldown.
+    assert.equal(attempts,2);assert.deepEqual(delays.filter(d=>d===31000),[31000]);assert.ok(!delays.includes(10000));
     attempts=0;
     globalThis.fetch=async()=>{attempts++;return Response.json(payload);};
     assert.equal((await publicGet('/public/predictions/current')).rows,1);assert.equal(attempts,1);
@@ -90,7 +92,7 @@ test('transient 503 gets exactly one delayed retry, then fails safely; later exp
 });
 test('502 then 200 on summary recovers with one retry; 429, 5xx on other routes, and network errors are never retried',async()=>{
   const oldFetch=globalThis.fetch,oldTimer=globalThis.setTimeout;let calls=0;
-  globalThis.setTimeout=(fn)=>{fn();return 0;};
+  globalThis.setTimeout=(fn,ms)=>{if(![15000,45000,135000].includes(ms))fn();return 0;};
   try{
     globalThis.fetch=async()=>++calls===1?new Response('',{status:502}):Response.json({ok:true});
     assert.deepEqual(await publicGet('/public/summary'),{ok:true});assert.equal(calls,2);

@@ -102,6 +102,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_credentials=False,
             allow_methods=["GET", "POST"],
             allow_headers=["Content-Type"],
+            # Not CORS-safelisted: without this the browser cannot read the
+            # backend's bounded wait for its single retry.
+            expose_headers=["Retry-After"],
         )
     application.add_middleware(HttpSecurity, cfg=cfg)
 

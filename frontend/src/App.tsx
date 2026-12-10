@@ -19,6 +19,7 @@ import {
   ModelInfoResponse, PageInfo, PageParams, CatalogRoute, PredictionAggregate,
 } from './types/api';
 import { api, parseRows } from './api/client';
+import type { PublicFailure } from './api/client';
 // @ts-ignore
 import { validateSnapshot, sourceAgeSeconds as computeSourceAge } from './api/snapshotSchema.js';
 import { classifyFreshness, nextFreshnessCheck, type DataSource } from './api/freshness.js';
@@ -28,6 +29,15 @@ import { browserSnapshot, rememberSnapshot, chooseSnapshot } from './api/snapsho
 import bundledSnapshotRaw from './data/snapshot.json';
 import { Language, translations } from './i18n/translations';
 
+// Sanitized failure class of the live read: the client's fixed label, or the
+// App's own contract checks. Anything else collapses to a generic label.
+const PUBLIC_FAILURES = new Set<PublicFailure>(['timeout','network','aborted','rate_limited','gateway',
+  'unavailable','dependency_timeout','http_error','invalid_response','query','inconsistent']);
+function failureClass(error: unknown): PublicFailure {
+  const failure = (error as {failure?: unknown} | null)?.failure;
+  if (typeof failure === 'string' && PUBLIC_FAILURES.has(failure as PublicFailure)) return failure as PublicFailure;
+  return error instanceof Error && error.message === 'Inconsistent current population' ? 'inconsistent' : 'invalid_response';
+}
 const bootSnapshot = chooseSnapshot(browserSnapshot(), validateSnapshot(bundledSnapshotRaw));
 const initialSnapshot = bootSnapshot.snapshot;
 
@@ -70,6 +80,10 @@ export function App() {
   const [snapshotOrigin, setSnapshotOrigin] = useState<'API'|'browser'|'backend'|'bundled'|'memory'>(bootSnapshot.origin);
   const scoringBusy = useRef(false);
   const mounted = useRef(false);
+  // Cancels the scoring read and its single retry wait when the page unmounts.
+  const liveAbort = useRef<AbortController | null>(null);
+  // Last sanitized failure class of the live read (diagnostics only, never payloads).
+  const [lastFailure, setLastFailure] = useState<PublicFailure | null>(null);
   const [dataSource, setDataSource] = useState<DataSource>(initialSnapshot ? 'LKG' : null);
   const [lastValidatedAt, setLastValidatedAt] = useState<string | null>(initialSnapshot?.capturedAt ?? null);
   useEffect(() => {
@@ -209,13 +223,18 @@ export function App() {
     setIsRefreshing(refresh || background);setError(false);
     if(!background){setLoading(true);setIsWaking(true);setCurrentLoading(true);}
     setWakingMessage(language==='it'?'Avvio del servizio dati…':'Waking data service…');
+    const controller=new AbortController();liveAbort.current=controller;
     try {
       // Summary owns the refresh; request the page after it to avoid competing
       // refreshes and transient 503s on an initially empty population.
       let summary=await api.getSummary((message,seconds)=>{if(active())setWakingMessage(
         language==='it'?`Connessione agli ultimi dati disponibili… (${seconds}s)`:`${message} (${seconds}s)`
-      );});
-      const response=await api.getCurrentPredictions(params.page_size??20,false,undefined,params);
+      );},{signal:controller.signal});
+      // After an automatic cache-only recovery of the summary, the dependent reads stay
+      // cache-only too: they must not start the build the recovery avoided. Organic
+      // loads (summary read normally) are unchanged.
+      const recovered=api.isCacheOnly?.(summary)===true;
+      const response=await api.getCurrentPredictions(params.page_size??20,false,undefined,params,{signal:controller.signal,cacheOnly:recovered});
       if(!active())return;
       summary=response.summary ?? summary;
       if(response.data.source_watermark!==summary.source_watermark ||
@@ -226,7 +245,7 @@ export function App() {
       // React batches this synchronous promotion: summary and rows share one population.
       setNetworkSummary(summary);networkWatermark.current=summary.source_watermark;networkGenerated.current=summary.query_generated_at;
       setCurrentPredictions(response.data.predictions);setCurrentPageInfo(response.pagination);
-      setPageLoaded(true);setCurrentError(false);setBackendOnline(true);
+      setPageLoaded(true);setCurrentError(false);setBackendOnline(true);setLastFailure(null);
       const retained=summary.snapshot_state==='retained' || response.data.snapshot_state==='retained';
       setSnapshotOrigin(retained?'backend':'API');setDataSource(retained?'LKG':'API');setLastValidatedAt(acquiredAt);setFreshnessNow(Date.now());
       if(response.data.threshold)setThreshold(response.data.threshold);
@@ -234,11 +253,12 @@ export function App() {
         const v=(params as any)[k];return v && v!=='all';
       });
       if(sameScope && params.page===1 && params.sort==='risk_desc')rememberSnapshot(summary,response.raw,acquiredAt);
-      void api.getCurrentAggregate({}).then(value=>{if(active()){setNetworkAggregate(value);if(sameScope)setCurrentAggregate(value);}},()=>{});
-      if(!sameScope)void api.getCurrentAggregate(params).then(value=>{if(active())setCurrentAggregate(value);},()=>{});
-    } catch {
-      if(active()){setBackendOnline(false);setError(true);setSnapshotOrigin(previous=>previous==='API'?'memory':previous);setDataSource(previous=>previous ? 'LKG' : null);}
+      void api.getCurrentAggregate({},{cacheOnly:recovered}).then(value=>{if(active()){setNetworkAggregate(value);if(sameScope)setCurrentAggregate(value);}},()=>{});
+      if(!sameScope)void api.getCurrentAggregate(params,{cacheOnly:recovered}).then(value=>{if(active())setCurrentAggregate(value);},()=>{});
+    } catch (failure) {
+      if(active()){setLastFailure(failureClass(failure));setBackendOnline(false);setError(true);setSnapshotOrigin(previous=>previous==='API'?'memory':previous);setDataSource(previous=>previous ? 'LKG' : null);}
     } finally {
+      if(liveAbort.current===controller)liveAbort.current=null;
       scoringBusy.current=false;
       if(attempt===liveGeneration.current){setLoading(false);setIsRefreshing(false);setIsWaking(false);}
       if(active()){setCurrentLoading(false);setCurrentAggregateLoading(false);}
@@ -248,6 +268,8 @@ export function App() {
 
   },[language,fetchCurrent]);
   useEffect(()=>{void fetchHistory(historyParams.current,!!initialSnapshot);},[fetchHistory]);
+  // Only a real unmount cancels the live read; a language change keeps it running.
+  useEffect(()=>()=>{liveAbort.current?.abort();},[]);
   useEffect(()=>{
     mounted.current=true;
     document.documentElement.lang=language;void loadData(false,!!initialSnapshot);
@@ -292,7 +314,7 @@ export function App() {
         onRefresh={() => {void loadData(true, true);void fetchHistory(historyParams.current,true);}}
         isRefreshing={isRefreshing}
       />
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 space-y-6" data-last-failure={lastFailure ?? undefined}>
         {networkSummary && dismissedInfoBanner !== `${snapshotOrigin}|${error}` && <div role="status" className="relative rounded-xl border border-[#E5E7EB] bg-white p-3 pr-10 text-sm text-[#4B5563]">
           <button type="button" onClick={() => setDismissedInfoBanner(`${snapshotOrigin}|${error}`)}
             aria-label={language==='it' ? 'Chiudi banner informativo' : 'Close information banner'}
