@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from app.contracts.public import PageQuery
+from app.contracts.public import AggregateQuery, PageQuery
 from app.core.config import Settings
 from app.data.databricks_client import DataAccessError, QueryTimeoutError
 from app.main import create_app
@@ -249,8 +249,11 @@ def test_case_cache_expired_serves_retained_without_query_when_cache_only(
         assert page.snapshot_state == "retained" and len(page.items) == 20
         with pytest.raises(DataAccessError):
             service.page(PageQuery(page=2), cache_only=True)
+        # Unfiltered network aggregate of the same build (M3-3 part B); filtered: 503.
+        network = service.aggregate(AggregateQuery(), cache_only=True)
+        assert network.snapshot_state == "retained" and network.total == result.scored_count
         with pytest.raises(DataAccessError):
-            service.aggregate(PageQuery(), cache_only=True)
+            service.aggregate(AggregateQuery(route="557"), cache_only=True)
     assert repository.population.call_count == expected_calls
 
 
@@ -374,8 +377,13 @@ def test_app_sequence_after_cache_only_recovery_starts_no_build():
     assert page["source_watermark"] == summary.json()["source_watermark"]
     assert page["population_summary"]["query_generated_at"] == summary.json()["query_generated_at"]
     assert len(page["items"]) == 20 and page["total"] == 101
-    # P0-b retained has no aggregates: a fast 503, never a rebuild from 20 rows.
-    assert network.status_code == 503 and filtered.status_code == 503
+    # Network aggregate computed at build time from the full population (never from
+    # the 20 retained rows), same build identity; filtered aggregates: a fast 503.
+    assert network.status_code == 200 and network.json()["snapshot_state"] == "retained"
+    assert network.json()["source_watermark"] == summary.json()["source_watermark"]
+    assert network.json()["query_generated_at"] == summary.json()["query_generated_at"]
+    assert network.json()["total"] == 101
+    assert filtered.status_code == 503
     assert repository.population.call_count == calls
 
 

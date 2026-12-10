@@ -112,6 +112,44 @@ through CORS. The page keeps the last failure as a fixed label (`timeout`, `netw
 `unavailable`, `dependency_timeout`, `gateway`, `rate_limited`, `inconsistent`, ...)
 in `data-last-failure`, without bodies, headers or network details.
 
+## Persisted retained snapshot (M3-3 part B)
+
+The backend's retained snapshot also survives a restart, in the application PostgreSQL
+database (table `public_current_snapshot`, one row). It does not replace E2 (#87): the
+scoring source and the Warehouse stay as they are, and the first visitor after a
+spin-down still waits for the organic build.
+
+- **Producer:** only the organic build that already happens. After it publishes the
+  in-memory cache and releases the population lock, the backend writes the top 20 rows,
+  the summary and the unfiltered network aggregate of that same build, computed from
+  the full population (never from the 20 rows). No warm-up, keep-alive, background
+  thread, scheduled read or GET after Persist.
+- **Writes:** one statement, only when the source watermark is strictly greater than
+  the stored one (enforced by the database: older, equal or same-feed rebuilds with
+  another model are not written). Watermarks more than 300 s in the future are rejected.
+  The process also skips feeds it has already written or read, so a same-feed rebuild
+  opens no connection.
+- **Reads (D1-a):** only on the failure, cooldown, concurrent-refresh and `cache=only`
+  paths, when memory has no retained snapshot; a failed or empty read is tried again
+  only on a later organic access, at least 30 s later.
+- **Validation, fail-closed:** payload version, size (256 KiB), SHA-256 of the exact
+  stored text, closed contract (no extra fields, at most 20 rows, no NaN/Infinity),
+  header columns, model identity (manifest digest, feature contract, threshold),
+  same-build coherence of summary, rows and aggregate, and the unchanged 24 h window.
+  Any failure means "no persisted snapshot", which is today's behaviour.
+- **Budgets:** read statement 1000 ms, write statement 1500 ms, lock 500 ms (`SET LOCAL`),
+  existing pool. At most one snapshot operation per process. Failures are logged with
+  fixed labels (`public_snapshot_store operation=... outcome=...`) and counted
+  (attempts, writes, monotonic conflicts, invalid, unavailable).
+- **Served from it:** summary, the default first page (`total` is the full population of
+  the build) and the unfiltered network aggregate, all with `snapshot_state: "retained"`.
+  Other pages, sorts, filters, search and filtered aggregates stay 503, as before.
+
+Database not configured, migration not applied or runtime grants missing: the store
+fails closed and serving is today's. Migration `0002_public_current_snapshot` and the
+runtime grant (`GRANT SELECT, INSERT, UPDATE ON public.public_current_snapshot`, no
+DELETE, no DDL) are explicit operator steps, see `PREDICTION_HISTORY.md`.
+
 ## Last-known-good snapshot refresh
 
 The manual `refresh-snapshot.yml` workflow starts only from `main`, keeps the validated

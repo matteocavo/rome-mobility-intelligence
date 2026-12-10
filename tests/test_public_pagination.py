@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 from sqlalchemy.dialects import postgresql
 
-from app.contracts.public import PageQuery
+from app.contracts.public import AggregateQuery, PageQuery
 from app.data.databricks_client import DataAccessError
 from app.ml.fixtures import synthetic_frame
 from app.persistence.public_history import filtered
@@ -280,8 +280,18 @@ def test_compact_retained_never_claims_filtered_or_full_population_support(param
     repository.population.side_effect = DataAccessError("quota")
     with pytest.raises(DataAccessError, match="default first page"):
         service.page(PageQuery(**params))
-    with pytest.raises(DataAccessError, match="aggregates unavailable"):
-        service.aggregate(PageQuery())
+    filters = {k: v for k, v in params.items() if k not in {"page", "page_size", "sort"}}
+    if filters:
+        with pytest.raises(DataAccessError, match="aggregates unavailable"):
+            service.aggregate(AggregateQuery(**filters))
+    # The unfiltered network aggregate of the same build stays available (M3-3 part B):
+    # computed from the full population at build time, never from the 20 retained rows.
+    network = service.aggregate(AggregateQuery())
+    assert network.snapshot_state == "retained"
+    assert (
+        network.total == 101
+        and network.major_count == before.population_summary["major_delay_count"]
+    )
     result = service.page(PageQuery())
     assert result.total == before.total and result.total == 101
     assert result.items == before.items and len(result.items) == 20

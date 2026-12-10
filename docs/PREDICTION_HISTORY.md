@@ -64,6 +64,10 @@ alembic upgrade head
 
 Use a separate runtime-role DSN afterwards. Migration rollback is an explicit operator action:
 `alembic downgrade base` drops prediction_history and its rows. Back up anything needed first.
+Revision `0002_public_current_snapshot` adds the one-row retained snapshot table (see
+`FRONTEND_DATA_FRESHNESS.md`); it has no foreign key to prediction_history. Grant the runtime
+role only `SELECT, INSERT, UPDATE` on `public.public_current_snapshot`. To undo only this
+revision use `alembic downgrade 0001_prediction_history`, never `downgrade base`.
 `alembic upgrade head --sql` generates the initial PostgreSQL DDL without a database connection.
 The migration role can perform DDL; the future runtime role must not be the migration owner.
 
@@ -140,7 +144,8 @@ exercise application logic only; they do not prove PostgreSQL runtime behavior. 
 used as a substitute. No real credentials or models are supplied to CI.
 
 Native integration is opt-in: provide TEST_DATABASE_URL privately for a **dedicated loopback
-PostgreSQL test database**, then run `pytest tests/test_postgresql_optional.py -q`.
+PostgreSQL test database**, then run `pytest tests/test_postgresql_optional.py tests/test_public_retained_snapshot.py -q`.
+CI runs the same tests in a dedicated job against the runner's ephemeral PostgreSQL.
 The test creates a randomly named temporary schema, applies the migration, verifies sequential
 and concurrent idempotence, model changes, CHECK-failure atomic rollback, native timeout and
 downgrade, then drops only that test schema. The test role needs schema creation permissions;
