@@ -19,6 +19,7 @@ from app.data.public_geography import PublicGeography
 from app.persistence.database import Database
 from app.persistence.history_repository import PredictionHistoryRepository
 from app.persistence.public_history import PublicHistory
+from app.persistence.retained_snapshot import RetainedSnapshotStore
 from app.services.historical_analytics import HistoricalAnalytics
 from app.services.model_service import ModelService
 from app.services.public_population import PublicPopulation
@@ -43,6 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             lambda: app.state.model,
             geography,
             test_mode=cfg.environment == "test",
+            store=RetainedSnapshotStore(app.state.database),
         )
         app.state.model = None
         app.state.model_error = False

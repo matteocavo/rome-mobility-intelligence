@@ -22,6 +22,12 @@ from app.contracts.public import (
     page_response,
     probability_bins,
 )
+from app.contracts.retained_snapshot import (
+    MAX_ROWS,
+    PAYLOAD_VERSION,
+    RetainedBuild,
+    RetainedSnapshotPayload,
+)
 from app.core.memory_usage import log_memory, reclaim_unused_memory
 from app.data.databricks_client import DataAccessError
 from app.services.public_summary import NetworkSummary, RouteRisk
@@ -29,7 +35,11 @@ from app.services.public_summary import NetworkSummary, RouteRisk
 # Immutable tuple storage has no per-row dict/fields-set. Pydantic validation still
 # covers every source row; only the selected <=50 rows become response models.
 PublicRow = namedtuple("PublicRow", PublicPrediction.model_fields)
-RetainedSnapshot = namedtuple("RetainedSnapshot", "rows summary expires")
+# `aggregate`: unfiltered network aggregate computed from the full population of the
+# same build (never recomputed from the twenty retained rows); None when unknown.
+RetainedSnapshot = namedtuple(
+    "RetainedSnapshot", "rows summary expires aggregate", defaults=(None,)
+)
 logger = logging.getLogger(__name__)
 # Existing serving limits, named so Retry-After derives from them (values unchanged).
 REFRESH_BUDGET_SECONDS = 150
@@ -63,14 +73,66 @@ def row_matcher(query):
     return matches
 
 
+def model_identity(model):
+    """Identity a persisted snapshot must match: manifest digest, contract, threshold."""
+    if model is None:
+        return {}
+    return {
+        "model_version": getattr(model, "model_version", None),
+        "feature_contract_hash": getattr(
+            getattr(model, "metadata", None), "feature_contract_hash", None
+        ),
+        "threshold": getattr(model, "threshold", None),
+    }
+
+
+def network_aggregate(rows, summary, metadata, generated_at):
+    """Unfiltered aggregate over the full population of one build."""
+    return compute_aggregate(rows, summary, lambda entry: True, metadata, generated_at)
+
+
+def compute_aggregate(rows, summary, matches, metadata, generated_at):
+    counts, total, major, observed, top = [0] * 10, 0, 0, 0, None
+    probability_sum = 0.0
+    for entry in rows:
+        if not matches(entry):
+            continue
+        item = entry[0]
+        total += 1
+        major += int(item.predicted_major_delay)
+        probability_sum += item.major_delay_probability
+        counts[bisect_right(BIN_EDGES, item.major_delay_probability)] += 1
+        delay = item.observed_current_delay_seconds
+        if delay is not None:
+            observed += 1
+            top = delay if top is None else max(top, delay)
+    return PredictionAggregate(
+        **metadata,
+        coverage="current_scoring_population",
+        total=total,
+        major_count=major,
+        observed_delay_count=observed,
+        average_probability=probability_sum / total if total else None,
+        max_observed_delay_seconds=top,
+        probability_bins=probability_bins(counts),
+        source_watermark=summary.source_watermark,
+        query_generated_at=generated_at,
+    )
+
+
 class PublicPopulation:
-    def __init__(self, repository, model_getter, geography, *, test_mode=False):
+    def __init__(self, repository, model_getter, geography, *, test_mode=False, store=None):
         self.repository, self.model_getter, self.geography = repository, model_getter, geography
         self.test_mode = test_mode
+        # Optional persistent store of the last valid retained snapshot (M3-3 part B).
+        # Read only on the error, cooldown, concurrent-refresh and cache-only paths
+        # (D1-a); written only after an organic build. Never a reason to refresh.
+        self.store = store
         self._lock, self._expires, self._failed_until = Lock(), 0, 0
         self._refresh_started = None
         self._rows, self._summary = [], None
         self._snapshot = None
+        self._network_aggregate = None
         self._retained_cache = None
 
     def _retained(self, snapshot=None):
@@ -85,6 +147,12 @@ class PublicPopulation:
             return None
         if isinstance(snapshot, RetainedSnapshot):
             return snapshot
+        aggregate = self._network_aggregate
+        if aggregate is not None and (
+            aggregate.source_watermark != watermark
+            or aggregate.query_generated_at != snapshot[1].query_generated_at
+        ):
+            aggregate = None
         # At most twenty existing immutable public rows; never retain a second
         # complete population, feature frame or filter/search index.
         rows = heapq.nsmallest(
@@ -92,7 +160,38 @@ class PublicPopulation:
             (entry[0] for entry in snapshot[0]),
             key=lambda row: (-row.major_delay_probability, row.observation_id),
         )
-        return RetainedSnapshot(rows, snapshot[1], snapshot[2])
+        return RetainedSnapshot(rows, snapshot[1], snapshot[2], aggregate)
+
+    def _persisted(self):
+        """Last valid persisted snapshot, validated fail-closed, or None. Never raises."""
+        if self.store is None:
+            return None
+        try:
+            payload = self.store.load(model_identity(self.model_getter()))
+        except Exception:
+            return None
+        if payload is None:
+            return None
+        rows = [
+            PublicRow(*(getattr(row, field) for field in PublicRow._fields)) for row in payload.rows
+        ]
+        retained = self._retained(
+            RetainedSnapshot(rows, payload.summary, 0, payload.network_aggregate)
+        )
+        if retained is not None and self._retained_cache is None:
+            self._retained_cache = retained
+        return retained
+
+    def _fallback(self, cached):
+        retained = self._retained(cached)
+        return retained if retained is not None else self._persisted()
+
+    def _save(self, payload, identity):
+        try:
+            outcome = self.store.save(payload, identity)
+        except Exception:
+            outcome = "failed"
+        logger.info("public_population_persist outcome=%s", outcome)
 
     def _metadata(self, snapshot):
         return {
@@ -110,10 +209,11 @@ class PublicPopulation:
             or time.monotonic() < self._failed_until
             or not self._lock.acquire(blocking=False)
         ):
-            retained = self._retained(cached)
+            retained = self._fallback(cached)
             if retained is not None:
                 return retained
             raise DataAccessError("Current population temporarily unavailable")
+        to_save = None
         try:
             cached = self._snapshot
             if cached is not None and time.monotonic() < min(self._expires, cached[2]):
@@ -124,6 +224,7 @@ class PublicPopulation:
                 raise DataAccessError("Operational model unavailable")
             self._retained_cache = self._retained(cached)
             self._rows, self._summary, self._snapshot = [], None, None
+            self._network_aggregate = None
             cached = None
             # Release the full population before loading its replacement. Retained
             # reads are explicitly restricted to summary and the default first page.
@@ -309,10 +410,15 @@ class PublicPopulation:
             # Free features/probabilities before publishing the compact public cache.
             del frame, values, delays
             reclaim_unused_memory()
+            # Network aggregate of this same build, from the full population.
+            aggregate = network_aggregate(result, summary, {}, now)
             self._rows, self._summary = result, summary
+            self._network_aggregate = aggregate
             self._expires = time.monotonic() + 300
             self._snapshot = (self._rows, self._summary, self._expires)
             self._retained_cache = None
+            if self.store is not None:
+                to_save = self._payload(result, summary, aggregate, model)
             log_memory("cache_ready")
             logger.info(
                 "public_population_cache rows=%d routes=%d duration_ms=%d total_ms=%d",
@@ -325,13 +431,44 @@ class PublicPopulation:
         except Exception:
             log_memory("failed")
             self._failed_until = time.monotonic() + FAILURE_COOLDOWN_SECONDS
-            retained = self._retained(cached)
+            retained = self._fallback(cached)
             if retained is not None:
                 return retained
             raise
         finally:
             self._refresh_started = None
             self._lock.release()
+            # After the population lock is released: the write is bounded by the
+            # store's statement budgets and never changes the response.
+            if to_save is not None:
+                self._save(*to_save)
+
+    @staticmethod
+    def _payload(result, summary, aggregate, model):
+        identity = model_identity(model)
+        try:
+            top = heapq.nsmallest(
+                MAX_ROWS,
+                (entry[0] for entry in result),
+                key=lambda row: (-row.major_delay_probability, row.observation_id),
+            )
+            payload = RetainedSnapshotPayload(
+                payload_version=PAYLOAD_VERSION,
+                build=RetainedBuild(
+                    source_watermark=summary.source_watermark,
+                    population_generated_at=summary.query_generated_at,
+                    model_version=identity["model_version"],
+                    feature_contract_hash=identity["feature_contract_hash"],
+                    threshold=identity["threshold"],
+                ),
+                summary=summary,
+                rows=[PublicPrediction.model_validate(row._asdict()) for row in top],
+                network_aggregate=aggregate,
+            )
+        except Exception:
+            logger.info("public_population_persist outcome=rejected_contract")
+            return None
+        return payload, identity
 
     def retry_after(self):
         """Whole seconds until a read can succeed without a new refresh, or None.
@@ -376,35 +513,19 @@ class PublicPopulation:
     def aggregate(self, query, cache_only=False):
         snapshot = self._ensure(cache_only)
         if isinstance(snapshot, RetainedSnapshot):
-            raise DataAccessError("Retained aggregates unavailable")
+            # Only the unfiltered network aggregate of the same build, as computed
+            # from its full population; filtered aggregates stay unavailable.
+            if snapshot.aggregate is None or query.model_dump() != type(query)().model_dump():
+                raise DataAccessError("Retained aggregates unavailable")
+            return snapshot.aggregate.model_copy(update=self._metadata(snapshot))
         rows, summary, _ = snapshot
         self._check(query, rows)
-        matches = row_matcher(query)
-        counts, total, major, observed, top = [0] * 10, 0, 0, 0, None
-        probability_sum = 0.0
-        for entry in rows:
-            if not matches(entry):
-                continue
-            item = entry[0]
-            total += 1
-            major += int(item.predicted_major_delay)
-            probability_sum += item.major_delay_probability
-            counts[bisect_right(BIN_EDGES, item.major_delay_probability)] += 1
-            delay = item.observed_current_delay_seconds
-            if delay is not None:
-                observed += 1
-                top = delay if top is None else max(top, delay)
-        return PredictionAggregate(
-            **self._metadata(snapshot),
-            coverage="current_scoring_population",
-            total=total,
-            major_count=major,
-            observed_delay_count=observed,
-            average_probability=probability_sum / total if total else None,
-            max_observed_delay_seconds=top,
-            probability_bins=probability_bins(counts),
-            source_watermark=summary.source_watermark,
-            query_generated_at=datetime.now(timezone.utc),
+        return compute_aggregate(
+            rows,
+            summary,
+            row_matcher(query),
+            self._metadata(snapshot),
+            datetime.now(timezone.utc),
         )
 
     def page(self, query, cache_only=False):

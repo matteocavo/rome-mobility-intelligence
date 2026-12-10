@@ -476,3 +476,32 @@ test('after a cache-only summary recovery, current and aggregate reads stay cach
   assert.deepEqual(seen,[['current',false],['aggregate',false]]);
  } finally {await app.close();}
 });
+
+test('retained-only backend (summary, default first page, unfiltered aggregate) renders without fabricated filtered data',async()=>{
+ // M3-3 part B: after a restart with the Warehouse unavailable the backend can serve only
+ // the persisted retained summary, the default first page and the unfiltered network
+ // aggregate of the same build. Filtered reads stay 503 and must not be invented.
+ const calls=[];
+ const retainedAggregate={snapshot_state:'retained',coverage:'current_scoring_population',total:2,major_count:1,
+  observed_delay_count:2,average_probability:.4,max_observed_delay_seconds:120,probability_bins:[],hourly:[],
+  source_watermark:stamp,query_generated_at:stamp};
+ const unavailable=()=>Object.assign(new Error('503'),{kind:'unavailable',transient:true});
+ const mock=api({getSummary:async()=>({...summary(2),snapshot_state:'retained'}),
+  getCurrentPredictions:async(_l,_f,_p,params)=>{calls.push(['current',params??{}]);
+   if(params&&Object.keys(params).some(k=>!['page','page_size','sort'].includes(k)&&params[k]))throw unavailable();
+   const r=current(2);r.data.snapshot_state='retained';return r;},
+  getCurrentAggregate:async params=>{calls.push(['aggregate',params??{}]);
+   if(params&&Object.values(params).some(Boolean))throw unavailable();return retainedAggregate;}});
+ const app=await mount(bundle,mock);
+ try{
+  assert.equal(app.views.HeroOverview.dataSource,'LKG');assert.equal(app.views.Header.dataStatus,'STALE');
+  assert.equal(app.views.TechnologySection.aggregate,retainedAggregate);
+  assert.equal(app.views.CentralMobilityMap.totalObservations,2);
+  const filteredCall=([,params])=>Object.entries(params).some(([k,v])=>!['page','page_size','sort'].includes(k)&&v&&v!=='all');
+  assert.equal(calls.filter(filteredCall).length,0,'startup reads only what a retained snapshot can serve');
+  await act(async()=>{app.views.CentralMobilityMap.onSelectLine('557');});
+  assert.ok(calls.some(filteredCall),'the line view asks for its filtered population');
+  assert.equal(app.views.LineDetailView.aggregate,null,'no filtered aggregate is fabricated');
+  assert.equal(app.views.TechnologySection.aggregate,retainedAggregate);
+ } finally {await app.close();}
+});

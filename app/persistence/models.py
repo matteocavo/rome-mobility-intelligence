@@ -10,8 +10,10 @@ from sqlalchemy import (
     Identity,
     Index,
     MetaData,
+    SmallInteger,
     String,
     Table,
+    Text,
     UniqueConstraint,
     func,
 )
@@ -73,4 +75,29 @@ Index(
     prediction_history.c.route_id,
     prediction_history.c.prediction_generated_at.desc(),
     prediction_history.c.id.desc(),
+)
+
+
+# Last valid public retained snapshot (one row). Separate from prediction_history:
+# no foreign key, no shared constraint. Payload is the exact canonical JSON text, so
+# its digest is verified on the stored bytes (JSONB would normalise them).
+public_current_snapshot = Table(
+    "public_current_snapshot",
+    metadata,
+    Column("slot", SmallInteger, primary_key=True, autoincrement=False),
+    Column("payload_version", SmallInteger, nullable=False),
+    Column("source_watermark", DateTime(timezone=True), nullable=False),
+    Column("population_generated_at", DateTime(timezone=True), nullable=False),
+    Column("stored_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("model_version", String(64), nullable=False),
+    Column("feature_contract_hash", String(64), nullable=False),
+    Column("threshold", Float, nullable=False),
+    Column("content_sha256", String(64), nullable=False),
+    Column("payload", Text, nullable=False),
+    CheckConstraint("slot = 1", name="ck_public_snapshot_slot"),
+    CheckConstraint("payload_version = 1", name="ck_public_snapshot_version"),
+    CheckConstraint("threshold > 0 AND threshold < 1", name="ck_public_snapshot_threshold"),
+    CheckConstraint("content_sha256 ~ '^[0-9a-f]{64}$'", name="ck_public_snapshot_digest"),
+    CheckConstraint("octet_length(payload) <= 262144", name="ck_public_snapshot_size"),
+    schema="public",
 )
