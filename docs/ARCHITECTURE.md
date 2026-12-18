@@ -50,6 +50,12 @@ Spark ML rimane ricerca/riferimento storico. Non si converte la Random Forest Sp
 il modello sklearn richiede selezione e valutazione proprie. Il core mantiene la preparazione
 causale sull'intero storico: non viene ricalcolata sul campione locale.
 
+Evoluzione futura, non implementata: serving di una rete regionale e multimodale sui dati
+NeTEx che RPT potrà produrre (Target Release `Future`). RMI consumerebbe solo dati prodotti
+da RPT, senza query al SQL Warehouse dal traffico pubblico e senza presentare l'offerta
+programmata come dato osservato o predetto. Direzione e vincoli:
+[RPT · docs/MULTIMODAL_NETEX_DIRECTION.md](https://github.com/matteocavo/rome-public-transport-reliability/blob/main/docs/MULTIMODAL_NETEX_DIRECTION.md).
+
 ## Struttura
 
 ```text
