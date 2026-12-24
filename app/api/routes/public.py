@@ -28,13 +28,24 @@ router = APIRouter(prefix="/public", tags=["Public persisted data"])
 CACHE_ONLY = "cache"
 
 
-def _cache_only(request: Request) -> bool:
+# `cache=prefer` marks the first browser read of a visit: a valid retained snapshot is
+# returned at once (declared as `snapshot_state=retained`), otherwise it is a normal read.
+# Older backends reject it with 422; the client then repeats the read without it.
+def _cache_mode(request: Request) -> str | None:
     values = request.query_params.getlist(CACHE_ONLY)
     if not values:
-        return False
-    if values != ["only"]:
+        return None
+    if values not in (["only"], ["prefer"]):
         raise HTTPException(422, "Public query schema is invalid")
-    return True
+    return values[0]
+
+
+def _cache_only(request: Request) -> bool:
+    return _cache_mode(request) == "only"
+
+
+def _prefer(request: Request) -> bool:
+    return _cache_mode(request) == "prefer"
 
 
 def _validated(request: Request, schema, *, cache_param=False):
@@ -42,7 +53,7 @@ def _validated(request: Request, schema, *, cache_param=False):
         raise HTTPException(422, "Duplicate query parameters are not supported")
     params = dict(request.query_params)
     if cache_param:
-        _cache_only(request)
+        _cache_mode(request)
         params.pop(CACHE_ONLY, None)
     try:
         return schema.model_validate(params)
@@ -71,10 +82,10 @@ def no_parameters(request: Request):
         raise HTTPException(422, "Query parameters are not supported")
 
 
-def network_parameters(request: Request) -> bool:
+def network_parameters(request: Request) -> str | None:
     if any(key != CACHE_ONLY for key in request.query_params):
         raise HTTPException(422, "Query parameters are not supported")
-    return _cache_only(request)
+    return _cache_mode(request)
 
 
 RETRY_AFTER_MAX_SECONDS = 150
@@ -96,11 +107,15 @@ def _retry_headers(service):
     return {"Retry-After": str(value)}
 
 
-def network_read(request, cache_only=False):
+def network_read(request, mode=None):
     service = None
     try:
         service = request.app.state.public_population
-        return service.summary(cache_only) if cache_only else service.summary()
+        if mode == "only":
+            return service.summary(True)
+        if mode == "prefer":
+            return service.summary(prefer=True)
+        return service.summary()
     except QueryTimeoutError:
         raise HTTPException(
             504, "Current scoring summary timeout", headers=_retry_headers(service)
@@ -119,13 +134,15 @@ def status(request: Request):
 
 
 @router.get("/summary", response_model=NetworkSummary)
-def summary(request: Request, cache_only: Annotated[bool, Depends(network_parameters)]):
-    return network_read(request, cache_only)
+def summary(request: Request, mode: Annotated[str | None, Depends(network_parameters)]):
+    return network_read(request, mode)
 
 
 @router.get("/predictions/current", response_model=PredictionPage)
 def current(request: Request, query: Annotated[PageQuery, Depends(current_parameters)]):
-    return page_read(request, "current", query, cache_only=_cache_only(request))
+    return page_read(
+        request, "current", query, cache_only=_cache_only(request), prefer=_prefer(request)
+    )
 
 
 @router.get("/predictions/history", response_model=PredictionPage)
@@ -137,7 +154,14 @@ def history(request: Request, query: Annotated[PageQuery, Depends(parameters)]):
 def current_aggregate(
     request: Request, query: Annotated[AggregateQuery, Depends(current_aggregate_parameters)]
 ):
-    return page_read(request, "current", query, "aggregate", cache_only=_cache_only(request))
+    return page_read(
+        request,
+        "current",
+        query,
+        "aggregate",
+        cache_only=_cache_only(request),
+        prefer=_prefer(request),
+    )
 
 
 @router.get("/predictions/history/aggregate", response_model=PredictionAggregate)
@@ -147,7 +171,7 @@ def history_aggregate(
     return page_read(request, "history", query, "aggregate")
 
 
-def page_read(request, kind, query, operation="page", cache_only=False):
+def page_read(request, kind, query, operation="page", cache_only=False, prefer=False):
     service = None
 
     def retry():
@@ -161,7 +185,11 @@ def page_read(request, kind, query, operation="page", cache_only=False):
             else request.app.state.public_history
         )
         method = getattr(service, operation)
-        return method(query, cache_only=True) if cache_only else method(query)
+        if cache_only:
+            return method(query, cache_only=True)
+        if prefer:
+            return method(query, prefer=True)
+        return method(query)
     except (DatabaseTimeout, QueryTimeoutError):
         raise HTTPException(504, "Public data query timeout", headers=retry()) from None
     except ValueError:

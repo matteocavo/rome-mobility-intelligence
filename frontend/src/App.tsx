@@ -135,6 +135,9 @@ export function App() {
   const historyParams=useRef<PageParams>({page:1,page_size:20,sort:'time_desc'});
   const currentGeneration=useRef(0),historyGeneration=useRef(0);
   const liveGeneration=useRef(0);
+  // One live follow-up per page after a retained first answer (never a loop).
+  const retainedFollowUp=useRef(false);
+  const loadDataRef=useRef<((refresh?:boolean,background?:boolean)=>Promise<void>)|null>(null);
   const networkWatermark=useRef<string|null>(initialSnapshot?.summary?.source_watermark ?? null);
   const networkGenerated=useRef<string|null>(initialSnapshot?.summary?.query_generated_at ?? null);
   const fetchCurrent=useCallback(async(params:PageParams, background=false, hydrationAttempt?:number):Promise<boolean>=>{
@@ -216,6 +219,11 @@ export function App() {
   const loadData=useCallback(async(refresh=false, background=false)=>{
     if(scoringBusy.current)return;
     scoringBusy.current=true;
+    // First read of a visit: `cache=prefer` lets the backend answer at once from its
+    // retained snapshot. A retained answer is followed by one normal background read,
+    // which brings live data (and filters) without a reload. Refreshes never prefer.
+    const prefer=!refresh;
+    let followUp=false;
     const params={...currentParams.current};
     const attempt=++liveGeneration.current;
     const generation=++currentGeneration.current;
@@ -229,12 +237,13 @@ export function App() {
       // refreshes and transient 503s on an initially empty population.
       let summary=await api.getSummary((message,seconds)=>{if(active())setWakingMessage(
         language==='it'?`Connessione agli ultimi dati disponibili… (${seconds}s)`:`${message} (${seconds}s)`
-      );},{signal:controller.signal});
+      );},{signal:controller.signal,prefer});
       // After an automatic cache-only recovery of the summary, the dependent reads stay
       // cache-only too: they must not start the build the recovery avoided. Organic
       // loads (summary read normally) are unchanged.
       const recovered=api.isCacheOnly?.(summary)===true;
-      const response=await api.getCurrentPredictions(params.page_size??20,false,undefined,params,{signal:controller.signal,cacheOnly:recovered});
+      const preferDependent=prefer && !recovered && summary.snapshot_state==='retained';
+      const response=await api.getCurrentPredictions(params.page_size??20,false,undefined,params,{signal:controller.signal,cacheOnly:recovered,prefer:preferDependent});
       if(!active())return;
       summary=response.summary ?? summary;
       if(response.data.source_watermark!==summary.source_watermark ||
@@ -249,12 +258,13 @@ export function App() {
       const retained=summary.snapshot_state==='retained' || response.data.snapshot_state==='retained';
       setSnapshotOrigin(retained?'backend':'API');setDataSource(retained?'LKG':'API');setLastValidatedAt(acquiredAt);setFreshnessNow(Date.now());
       if(response.data.threshold)setThreshold(response.data.threshold);
+      if(retained && prefer && !recovered && !retainedFollowUp.current){retainedFollowUp.current=true;followUp=true;}
       const sameScope = !['route','stop','query','risk_class','mode','from','to'].some(k=>{
         const v=(params as any)[k];return v && v!=='all';
       });
       if(sameScope && params.page===1 && params.sort==='risk_desc')rememberSnapshot(summary,response.raw,acquiredAt);
-      void api.getCurrentAggregate({},{cacheOnly:recovered}).then(value=>{if(active()){setNetworkAggregate(value);if(sameScope)setCurrentAggregate(value);}},()=>{});
-      if(!sameScope)void api.getCurrentAggregate(params,{cacheOnly:recovered}).then(value=>{if(active())setCurrentAggregate(value);},()=>{});
+      void api.getCurrentAggregate({},{cacheOnly:recovered,prefer:preferDependent}).then(value=>{if(active()){setNetworkAggregate(value);if(sameScope)setCurrentAggregate(value);}},()=>{});
+      if(!sameScope)void api.getCurrentAggregate(params,{cacheOnly:recovered,prefer:preferDependent}).then(value=>{if(active())setCurrentAggregate(value);},()=>{});
     } catch (failure) {
       if(active()){setLastFailure(failureClass(failure));setBackendOnline(false);setError(true);setSnapshotOrigin(previous=>previous==='API'?'memory':previous);setDataSource(previous=>previous ? 'LKG' : null);}
     } finally {
@@ -264,9 +274,11 @@ export function App() {
       if(active()){setCurrentLoading(false);setCurrentAggregateLoading(false);}
       const pending=pendingCurrent.current;pendingCurrent.current=null;
       if(pending && mounted.current)void fetchCurrent(pending,false);
+      else if(followUp && mounted.current)queueMicrotask(()=>{if(mounted.current)void loadDataRef.current?.(true,true);});
     }
 
   },[language,fetchCurrent]);
+  loadDataRef.current=loadData;
   useEffect(()=>{void fetchHistory(historyParams.current,!!initialSnapshot);},[fetchHistory]);
   // Only a real unmount cancels the live read; a language change keeps it running.
   useEffect(()=>()=>{liveAbort.current?.abort();},[]);
@@ -291,6 +303,10 @@ export function App() {
 
   const liveScoringFailed = error || currentError;
   const degraded = liveScoringFailed && serviceReachable;
+  // Data older than the backend's 24 h retained window that did not come from the
+  // backend (bundled, browser or page copy): shown as an archive, never as current.
+  const archived = dataSource === 'LKG' && snapshotOrigin !== 'backend' && snapshotOrigin !== 'API' &&
+    !!networkSummary?.source_watermark && computeSourceAge(networkSummary.source_watermark, freshnessNow) > 86400;
   const freshness = classifyFreshness({ watermark: networkSummary?.source_watermark,
     source: dataSource, receivedAt: lastValidatedAt, now: freshnessNow });
   return (
@@ -328,11 +344,14 @@ export function App() {
           <p>{t.states.unavailable}. {language === 'it' ? 'Nessun dato dimostrativo viene mostrato.' : 'No synthetic data is shown.'}</p>
           <button type="button" onClick={() => loadData(true, false)} className="underline">{language === 'it' ? 'Riprova' : 'Retry'}</button>
         </div>}
-        {degraded && dataSource === 'LKG' && lastValidatedAt && dismissedLkgBanner !== `${snapshotOrigin}|${error}|${currentError}|${lastValidatedAt}` && <div role="status" className="relative bg-white border border-[#FFB300] rounded-xl p-3 pr-10 text-sm text-[#4B5563]">
+        {degraded && dataSource === 'LKG' && lastValidatedAt && dismissedLkgBanner !== `${snapshotOrigin}|${error}|${currentError}|${lastValidatedAt}` && <div role={archived ? 'alert' : 'status'} data-archive={archived ? 'true' : undefined} className="relative bg-white border border-[#FFB300] rounded-xl p-3 pr-10 text-sm text-[#4B5563]">
           <button type="button" onClick={() => setDismissedLkgBanner(`${snapshotOrigin}|${error}|${currentError}|${lastValidatedAt}`)}
             aria-label={language==='it' ? 'Chiudi avviso snapshot' : 'Close snapshot notice'}
             className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded text-[#6B7280] hover:text-[#111827] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8E001C]"><span aria-hidden="true">×</span></button>
-          {language === 'it'
+          {archived ? (language === 'it'
+            ? `Dati recenti non disponibili in questo momento. Quello che vedi è un archivio${networkSummary?.source_watermark ? ` del feed sorgente delle ${new Date(networkSummary.source_watermark).toLocaleString('it-IT',{timeZone:'Europe/Rome'})}` : ''}: non descrive la situazione attuale. Riprova tra qualche minuto con il pulsante Aggiorna.`
+            : `Recent data are not available right now. What you see is an archive${networkSummary?.source_watermark ? ` of the source feed as of ${new Date(networkSummary.source_watermark).toLocaleString('en-GB',{timeZone:'Europe/Rome'})}` : ''}: it does not describe the current situation. Try again in a few minutes with the Refresh button.`)
+          : language === 'it'
             ? `Le previsioni correnti non sono al momento disponibili: sono mostrati i dati dell'ultimo snapshot validato. Snapshot acquisito il ${new Date(lastValidatedAt).toLocaleString('it-IT',{timeZone:'Europe/Rome'})}${networkSummary?.source_watermark ? `; i dati si riferiscono al feed sorgente delle ${new Date(networkSummary.source_watermark).toLocaleString('it-IT',{timeZone:'Europe/Rome'})}` : ''}. L'ora di acquisizione non coincide con l'ora dei dati. Non sono dati in tempo reale.`
             : `Current predictions are temporarily unavailable: the last validated snapshot is shown. Snapshot captured on ${new Date(lastValidatedAt).toLocaleString('en-GB',{timeZone:'Europe/Rome'})}${networkSummary?.source_watermark ? `; the data refer to the source feed as of ${new Date(networkSummary.source_watermark).toLocaleString('en-GB',{timeZone:'Europe/Rome'})}` : ''}. The capture time is not the time of the data. This is not real-time data.`}
         </div>}

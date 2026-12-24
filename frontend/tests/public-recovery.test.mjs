@@ -67,8 +67,9 @@ test('retry plan: valid header within budget, fallback, over budget, gateway, ti
   for (const path of ['/public/summary', '/public/predictions/current']) {
     assert.deepEqual(retryPlan(path, err('unavailable', 7000)), {delay:7000, cacheOnly:true});
     assert.deepEqual(retryPlan(path, err('unavailable', 60000)), {delay:60000, cacheOnly:true}, 'budget is inclusive');
-    assert.equal(retryPlan(path, err('unavailable', 61000)), null, 'over budget: no early retry');
-    assert.equal(retryPlan(path, err('dependency_timeout', 150000)), null);
+    assert.deepEqual(retryPlan(path, err('unavailable', 61000)), {delay:10000, cacheOnly:true, pollUntilMs:61000}, 'over budget: build in progress, bounded cache-only polling');
+    assert.deepEqual(retryPlan(path, err('dependency_timeout', 150000)), {delay:10000, cacheOnly:true, pollUntilMs:150000});
+    assert.deepEqual(retryPlan(path, err('unavailable', 900000)), {delay:10000, cacheOnly:true, pollUntilMs:150000}, 'capped at the 150 s refresh budget');
     assert.deepEqual(retryPlan(path, err('unavailable')), {delay:31000, cacheOnly:true}, 'missing/invalid header');
     assert.deepEqual(retryPlan(path, err('dependency_timeout')), {delay:31000, cacheOnly:true});
     assert.deepEqual(retryPlan(path, err('gateway')), {delay:10000, cacheOnly:false});
@@ -120,16 +121,69 @@ test('missing or invalid Retry-After falls back to 31 s, cache-only', async () =
   }
 });
 
-test('Retry-After above the 60 s budget ends the read at once, without waiting or retrying', async () => {
-  for (const value of ['61', '150', '900']) {
+test('Retry-After above the 60 s budget: cache-only polls every 10 s until the build is ready', async () => {
+  const h = harness();
+  const calls = recorder(h, n => Promise.resolve(n < 4 ? status(503, {'Retry-After': String(120 - n * 10)}) : Response.json({ok:'built'})));
+  try {
+    assert.deepEqual(await publicGet('/public/summary'), {ok:'built'});
+    assert.equal(calls(), 4);
+    assert.doesNotMatch(h.urls[0], /cache=/);
+    for (const url of h.urls.slice(1)) assert.match(url, /\/public\/summary\?cache=only$/, 'every poll is cache-only');
+    assert.equal(h.delays.filter(ms => ms === 10000).length, 3);
+    assert.deepEqual(h.pending(), [], 'no residual timers');
+  } finally { h.restore(); }
+});
+
+test('build polling stops at the Retry-After budget (max 150 s) and never on a non-transient error', async () => {
+  for (const [value, polls] of [['61', 6], ['150', 15], ['900', 15]]) {
     const h = harness();
     const calls = recorder(h, () => Promise.resolve(status(503, {'Retry-After':value})));
     try {
-      await assert.rejects(publicGet('/public/summary'), e => e.failure === 'unavailable' && e.retryAfterMs === Number(value) * 1000);
-      assert.equal(calls(), 1, value); assert.ok(h.delays.every(ms => REQUEST_TIMEOUTS.includes(ms)), 'no wait scheduled');
+      await assert.rejects(publicGet('/public/summary'), e => e.failure === 'unavailable');
+      assert.equal(calls(), 1 + polls, value);
       assert.deepEqual(h.pending(), []);
     } finally { h.restore(); }
   }
+  const h = harness();
+  const calls = recorder(h, n => Promise.resolve(n === 1 ? status(503, {'Retry-After':'120'}) : status(422)));
+  try {
+    await assert.rejects(publicGet('/public/summary'), e => e.failure === 'http_error');
+    assert.equal(calls(), 2, 'an older backend ends the wait at once');
+  } finally { h.restore(); }
+});
+
+test('cancellation during build polling sends no further request', async () => {
+  const h = harness({fireWaits: ms => ms !== 10000 || h.delays.filter(d => d === 10000).length < 2});
+  const controller = new AbortController();
+  const calls = recorder(h, () => Promise.resolve(status(503, {'Retry-After':'120'})));
+  try {
+    const read = publicGet('/public/summary', undefined, undefined, false, {signal: controller.signal});
+    await new Promise(r => globalThis.queueMicrotask ? setImmediate(r) : r());
+    controller.abort();
+    await assert.rejects(read, e => e.failure === 'aborted');
+    assert.equal(calls(), 2);
+  } finally { h.restore(); }
+});
+
+test('prefer: first read sends cache=prefer and an older backend (422) is read again normally', async () => {
+  let h = harness();
+  recorder(h, () => Promise.resolve(Response.json({ok:'retained'})));
+  try {
+    assert.deepEqual(await publicGet('/public/summary', undefined, undefined, false, {prefer:true}), {ok:'retained'});
+    assert.match(h.urls[0], /\/public\/summary\?cache=prefer$/);
+  } finally { h.restore(); }
+  h = harness();
+  const calls = recorder(h, n => Promise.resolve(n === 1 ? status(422) : Response.json({ok:'live'})));
+  try {
+    assert.deepEqual(await publicGet('/public/predictions/current', new URLSearchParams({page:'1'}), undefined, false, {prefer:true}), {ok:'live'});
+    assert.equal(calls(), 2); assert.match(h.urls[0], /page=1&cache=prefer$/); assert.doesNotMatch(h.urls[1], /cache=/);
+  } finally { h.restore(); }
+  h = harness();
+  recorder(h, () => Promise.resolve(Response.json({ok:true})));
+  try {
+    await publicGet('/public/routes', undefined, undefined, false, {prefer:true});
+    assert.doesNotMatch(h.urls[0], /cache=/, 'non-scoring routes never carry the parameter');
+  } finally { h.restore(); }
 });
 
 test('a second failure is never retried again, even with a valid Retry-After', async () => {
