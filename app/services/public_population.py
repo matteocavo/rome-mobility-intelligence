@@ -134,6 +134,7 @@ class PublicPopulation:
         self._snapshot = None
         self._network_aggregate = None
         self._retained_cache = None
+        self._last_save_outcome = None
 
     def _retained(self, snapshot=None):
         snapshot = snapshot if snapshot is not None else self._retained_cache
@@ -191,16 +192,38 @@ class PublicPopulation:
             outcome = self.store.save(payload, identity)
         except Exception:
             outcome = "failed"
+        self._last_save_outcome = outcome
         logger.info("public_population_persist outcome=%s", outcome)
+
+    def refresh_retained(self):
+        """Service-triggered rebuild after a Persist cycle (B1). Returns (outcome, watermark).
+
+        One normal build of the latest feed, ignoring the 300 s in-memory cache so the
+        snapshot follows the feed the Persist cycle just read. Never runs concurrently
+        with another build and never retries: the caller treats any outcome as final.
+        """
+        if self.store is None or not getattr(self.store, "enabled", False):
+            return "disabled", None
+        if self._lock.locked():
+            return "busy", None
+        self._last_save_outcome = None
+        snapshot = self._ensure(force=True)
+        watermark = snapshot[1].source_watermark if snapshot[1] is not None else None
+        if isinstance(snapshot, RetainedSnapshot):
+            # Lost the lock race or the build failed and the fallback answered.
+            return "not_built", watermark
+        if snapshot[1].status == "no_data":
+            return "no_data", None
+        return self._last_save_outcome or "not_saved", watermark
 
     def _metadata(self, snapshot):
         return {
             "snapshot_state": "retained" if isinstance(snapshot, RetainedSnapshot) else "available"
         }
 
-    def _ensure(self, cache_only=False, *, prefer=False):
+    def _ensure(self, cache_only=False, *, prefer=False, force=False):
         cached = self._snapshot
-        if cached is not None and time.monotonic() < min(self._expires, cached[2]):
+        if not force and cached is not None and time.monotonic() < min(self._expires, cached[2]):
             return cached
         # prefer: a first browser read (`cache=prefer`). A valid retained snapshot is
         # the immediate answer, so the first visitor never waits for the warehouse;
@@ -224,7 +247,11 @@ class PublicPopulation:
         to_save = None
         try:
             cached = self._snapshot
-            if cached is not None and time.monotonic() < min(self._expires, cached[2]):
+            if (
+                not force
+                and cached is not None
+                and time.monotonic() < min(self._expires, cached[2])
+            ):
                 return cached
             self._refresh_started = time.monotonic()
             model = self.model_getter()

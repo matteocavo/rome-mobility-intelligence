@@ -16,6 +16,7 @@ PROTECTED_PATHS = frozenset(
         "/predict/batch",
         "/predictions/current",
         "/predictions/current/persist",
+        "/predictions/current/retained-snapshot",
         "/predictions/history",
         "/model/info",
     }

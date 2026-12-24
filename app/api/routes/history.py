@@ -1,6 +1,7 @@
 """Manual/internal persistence trigger and bounded, read-only application history."""
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Annotated
 
@@ -123,6 +124,78 @@ def persist_current(
         raise persist_error(
             503, "internal_error", "Prediction persistence temporarily unavailable"
         ) from None
+
+
+RETAINED_OUTCOMES = frozenset(
+    {
+        "written",
+        "monotonic_conflict",
+        "skipped_not_newer",
+        "skipped_busy",
+        "busy",
+        "not_built",
+        "no_data",
+        "not_saved",
+        "disabled",
+        "unavailable",
+        "failed",
+        "rejected_future",
+        "rejected_size",
+        "rejected_contract",
+    }
+)
+
+
+async def no_body_or_query(request: Request):
+    if request.query_params:
+        raise HTTPException(422, "Query parameters are not supported")
+    async for chunk in request.stream():
+        if chunk:
+            raise HTTPException(422, "Request body is not supported")
+
+
+@router.post(
+    "/predictions/current/retained-snapshot",
+    dependencies=[Depends(no_body_or_query)],
+    description=(
+        "Internal trigger, called once after a successful Persist cycle: rebuilds the "
+        "current population from the latest feed and stores the retained snapshot. "
+        "Returns only a fixed outcome label."
+    ),
+)
+def refresh_retained_snapshot(request: Request):
+    service = request.app.state.public_population
+    started = time.perf_counter()
+    try:
+        outcome, watermark = service.refresh_retained()
+    except QueryTimeoutError:
+        logger.warning("retained_refresh error_code=%s", "databricks_query_timeout")
+        raise persist_error(
+            504, "databricks_query_timeout", "Retained snapshot refresh timeout"
+        ) from None
+    except DataQuotaExhaustedError:
+        logger.warning("retained_refresh error_code=%s", DataQuotaExhaustedError.error_code)
+        raise HTTPException(
+            503,
+            {"error_code": DataQuotaExhaustedError.error_code,
+             "message": DataQuotaExhaustedError.public_message},
+        ) from None
+    except Exception:
+        logger.warning("retained_refresh error_code=%s", "databricks_unavailable")
+        raise persist_error(
+            503, "databricks_unavailable", "Retained snapshot refresh unavailable"
+        ) from None
+    if outcome not in RETAINED_OUTCOMES:
+        outcome = (
+            "rejected_contract" if str(outcome).startswith("rejected_") else "failed"
+        )
+    duration_ms = round((time.perf_counter() - started) * 1000)
+    logger.info("retained_refresh outcome=%s duration_ms=%d", outcome, duration_ms)
+    return {
+        "outcome": outcome,
+        "source_watermark": watermark.isoformat() if watermark is not None else None,
+        "duration_ms": duration_ms,
+    }
 
 
 def history_query(request: Request) -> HistoryQuery:
