@@ -32,3 +32,15 @@ jobs:
           RMI_SERVICE_API_KEY: ${{ secrets.RMI_SERVICE_API_KEY }}
           RMI_FETCH_HISTORY: 'false'
         run: python3 -m scripts.persist_current_predictions
+      # Non-blocking, separate step (issue #106, B1): refreshes the retained public snapshot
+      # from the feed the Persist step just read, so the first visitor never depends on an
+      # earlier visit. Off until RMI_RETAINED_REFRESH_ENABLED is set; its failure never
+      # fails the job and it runs only after a successful Persist step.
+      - name: Refresh retained public snapshot (non-blocking)
+        if: success() && vars.RMI_RETAINED_REFRESH_ENABLED == 'true'
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          RMI_API_BASE_URL: ${{ secrets.RMI_API_BASE_URL }}
+          RMI_SERVICE_API_KEY: ${{ secrets.RMI_SERVICE_API_KEY }}
+        run: python3 -m scripts.refresh_retained_snapshot

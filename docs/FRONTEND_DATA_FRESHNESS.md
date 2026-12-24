@@ -136,14 +136,24 @@ in `data-last-failure`, without bodies, headers or network details.
 
 The backend's retained snapshot also survives a restart, in the application PostgreSQL
 database (table `public_current_snapshot`, one row). It does not replace E2 (#87): the
-scoring source and the Warehouse stay as they are, and the first visitor after a
-spin-down still waits for the organic build.
+scoring source and the Warehouse stay as they are. With the post-Persist refresh enabled
+(below) the first visitor after a spin-down is served from it at once; otherwise it
+depends on an earlier successful visit within 24 h.
 
 - **Producer:** only the organic build that already happens. After it publishes the
   in-memory cache and releases the population lock, the backend writes the top 20 rows,
   the summary and the unfiltered network aggregate of that same build, computed from
-  the full population (never from the 20 rows). No warm-up, keep-alive, background
-  thread, scheduled read or GET after Persist.
+  the full population (never from the 20 rows). No warm-up, keep-alive or background
+  thread.
+- **Post-Persist refresh (B1, issue #106):** when the repository variable
+  `RMI_RETAINED_REFRESH_ENABLED` is `true`, the Persist workflow runs a separate step
+  after a successful Persist: one authenticated `POST
+  /predictions/current/retained-snapshot` (service key, no body, no query) that runs the
+  same build on the feed Persist just read, ignoring the 300 s in-memory cache, and
+  stores the snapshot. One attempt, no retry, 170 s client timeout, 4 min step timeout,
+  `continue-on-error`: it can neither fail nor delay Persist. It never runs alongside
+  another build (`busy`). Fixed outcome labels only (`retained_refresh outcome=...`).
+  Rollback: unset the variable.
 - **Writes:** one statement, only when the source watermark is strictly greater than
   the stored one (enforced by the database: older, equal or same-feed rebuilds with
   another model are not written). Watermarks more than 300 s in the future are rejected.

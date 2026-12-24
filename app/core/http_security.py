@@ -194,7 +194,13 @@ class HttpSecurity:
                     "public"
                     if path.startswith("/public/")
                     else "inference"
-                    if path in {"/predict", "/predict/batch", "/predictions/current"}
+                    if path
+                    in {
+                        "/predict",
+                        "/predict/batch",
+                        "/predictions/current",
+                        "/predictions/current/retained-snapshot",
+                    }
                     else ("write" if path == "/predictions/current/persist" else "read")
                 )
                 wait = (
