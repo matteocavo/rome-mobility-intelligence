@@ -20,7 +20,11 @@ export class PublicApiError extends Error {
 // cacheOnly: the read follows an automatic cache-only recovery. It is sent with
 // `cache=only` from the start and never retried, so the reads that depend on a
 // recovered summary (current page, aggregates) cannot start a new build either.
-export interface ReadOptions { signal?: AbortSignal; cacheOnly?: boolean }
+// prefer: the first scoring read of a visit is sent with `cache=prefer`. The backend
+// answers at once from a valid retained snapshot (declared `snapshot_state=retained`)
+// and otherwise reads normally. An older backend rejects it (422): the read is then
+// repeated once without the parameter, so the page behaves as before.
+export interface ReadOptions { signal?: AbortSignal; cacheOnly?: boolean; prefer?: boolean }
 const CACHE_ONLY_PATHS = new Set(['/public/summary', '/public/predictions/current', '/public/predictions/current/aggregate']);
 // Responses obtained through a cache-only read (recovery or dependent read).
 const cacheOnlyResults = new WeakSet<object>();
@@ -35,6 +39,14 @@ export function publicGet(path: string, query = new URLSearchParams(),
     const cacheQuery = new URLSearchParams(query); cacheQuery.set('cache', 'only');
     return readWithSingleRetry(path, cacheQuery, progress, true, options.signal, CACHE_ONLY_TIMEOUT_MS);
   }
+  if (options.prefer && CACHE_ONLY_PATHS.has(path)) {
+    const preferQuery = new URLSearchParams(query); preferQuery.set('cache', 'prefer');
+    return readWithSingleRetry(path, preferQuery, progress, noRetry, options.signal).catch(error => {
+      if (error instanceof PublicApiError && error.failure === 'http_error' && !options.signal?.aborted)
+        return publicGet(path, query, progress, noRetry, {signal: options.signal});
+      throw error;
+    });
+  }
   const key = path + '?' + query.toString();
   if (options.signal) return readWithSingleRetry(path, query, progress, noRetry, options.signal);
   const existing = inFlight.get(key);
@@ -44,11 +56,12 @@ export function publicGet(path: string, query = new URLSearchParams(),
   return request;
 }
 
-// At most one retry per read, never a loop. Nominal worst case for one read:
-// 135 s first attempt + 60 s wait + 15 s cache-only re-read = 210 s (502 path:
-// 135 + 10 + 45 = 190 s). The live load reads summary, then current: 420 s at most.
+// At most one retry per read, except the bounded build wait below. Nominal worst case
+// for one read: 135 s first attempt + 60 s wait + 15 s cache-only re-read = 210 s (502
+// path: 135 + 10 + 45 = 190 s; build wait: 150 s of 10 s cache-only polls).
 // - Scoring routes (summary/current), 503/504: wait for the backend's Retry-After
-//   (whole seconds). Above the 60 s budget the read ends at once, without retry.
+//   (whole seconds). Above the 60 s budget the backend is building: cache-only
+//   re-reads every 10 s until that Retry-After (max 150 s) has elapsed.
 //   Missing or invalid header: 31 s, which outlasts the backend's 30 s cooldown.
 // - Scoring routes, browser timeout: the backend may still be building. Wait 30 s.
 // - Both re-reads are cache-only (`cache=only`): the backend answers from memory or
@@ -64,6 +77,12 @@ export const BACKEND_COOLDOWN_RETRY_DELAY_MS = 31000;
 export const TIMEOUT_RETRY_DELAY_MS = 30000;
 export const HISTORY_RETRY_DELAY_MS = 1500;
 export const MAX_RETRY_WAIT_MS = 60000;
+// A Retry-After above MAX_RETRY_WAIT_MS means the backend is building the population.
+// Instead of giving up, the client re-reads cache-only every BUILD_POLL_DELAY_MS until
+// that Retry-After (capped at the backend's 150 s refresh budget) has elapsed. Cache-only
+// reads never start a refresh, so waiting cannot cause a warehouse query.
+export const BUILD_POLL_DELAY_MS = 10000;
+export const BUILD_WAIT_CAP_MS = 150000;
 export const CACHE_ONLY_TIMEOUT_MS = 15000;
 const HISTORY_PATHS = new Set(['/public/predictions/history', '/public/predictions/history/aggregate']);
 const SCORING_RETRY_PATHS = new Set(['/public/summary', '/public/predictions/current']);
@@ -74,7 +93,7 @@ export function parseRetryAfter(value: string | null): number | null {
   const seconds = Number(value.trim());
   return seconds >= 1 ? seconds * 1000 : null;
 }
-export interface RetryPlan { delay: number; cacheOnly: boolean }
+export interface RetryPlan { delay: number; cacheOnly: boolean; pollUntilMs?: number }
 export function retryPlan(path: string, error: PublicApiError): RetryPlan | null {
   if (HISTORY_PATHS.has(path)) return error.transient ? {delay: HISTORY_RETRY_DELAY_MS, cacheOnly: false} : null;
   if (!SCORING_RETRY_PATHS.has(path)) return null;
@@ -82,7 +101,8 @@ export function retryPlan(path: string, error: PublicApiError): RetryPlan | null
   if (!error.transient) return null;
   if (error.failure === 'gateway') return {delay: GATEWAY_RETRY_DELAY_MS, cacheOnly: false};
   if (error.retryAfterMs === null) return {delay: BACKEND_COOLDOWN_RETRY_DELAY_MS, cacheOnly: true};
-  return error.retryAfterMs <= MAX_RETRY_WAIT_MS ? {delay: error.retryAfterMs, cacheOnly: true} : null;
+  if (error.retryAfterMs <= MAX_RETRY_WAIT_MS) return {delay: error.retryAfterMs, cacheOnly: true};
+  return {delay: BUILD_POLL_DELAY_MS, cacheOnly: true, pollUntilMs: Math.min(error.retryAfterMs, BUILD_WAIT_CAP_MS)};
 }
 function wait(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -110,12 +130,23 @@ async function readWithSingleRetry(path: string, query: URLSearchParams,
       if (noRetry || !(error instanceof PublicApiError)) throw error;
       const plan = retryPlan(path, error);
       if (plan === null) throw error;
-      await wait(plan.delay, signal);
       const retryQuery = new URLSearchParams(query);
       if (plan.cacheOnly) retryQuery.set('cache', 'only');
-      const value = await publicRead(path, retryQuery, true, signal, plan.cacheOnly ? CACHE_ONLY_TIMEOUT_MS : undefined);
-      if (plan.cacheOnly && typeof value === 'object' && value !== null) cacheOnlyResults.add(value);
-      return value;
+      // Build in progress: bounded cache-only polling (see BUILD_POLL_DELAY_MS).
+      let waited = 0;
+      while (true) {
+        await wait(plan.delay, signal);
+        waited += plan.delay;
+        try {
+          const value = await publicRead(path, retryQuery, true, signal, plan.cacheOnly ? CACHE_ONLY_TIMEOUT_MS : undefined);
+          if (plan.cacheOnly && typeof value === 'object' && value !== null) cacheOnlyResults.add(value);
+          return value;
+        } catch (retryError) {
+          const building = plan.pollUntilMs !== undefined && retryError instanceof PublicApiError &&
+            retryError.transient && ['unavailable', 'dependency_timeout'].includes(retryError.failure);
+          if (!building || waited + plan.delay > plan.pollUntilMs!) throw retryError;
+        }
+      }
     }
   } finally { if (ticker !== undefined) clearInterval(ticker); }
 }

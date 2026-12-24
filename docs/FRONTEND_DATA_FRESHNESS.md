@@ -79,10 +79,12 @@ DELAYED, the 4h30 UI boundary or the two-hour persistence admission policy.
 ## Recovery of the current-population reads
 
 Each scoring read (`/public/summary`, `/public/predictions/current`) gets at most one
-retry, never a loop:
+retry, except the bounded build wait below:
 
 - 503/504: the backend's `Retry-After` (whole seconds) is honoured up to the 60 s
-  budget. A larger value ends the read at once, without waiting or retrying. A missing
+  budget. A larger value means the backend is building the population: the page
+  re-reads `cache=only` every 10 s until that `Retry-After` (at most 150 s, the refresh
+  budget) has elapsed, then ends the read. These polls never start a refresh. A missing
   or invalid header waits 31 s, which outlasts the backend's 30 s failure cooldown.
 - Browser timeout (135 s): wait 30 s, then re-read once.
 - Both re-reads add `cache=only`: the backend answers from memory or its retained
@@ -102,7 +104,8 @@ retry, never a loop:
 - 429, network errors and cancellation are not retried. Unmounting the page cancels
   the request and any pending wait. A language change or section navigation does not.
 
-Nominal maximum per read: 135 s + 60 s + 15 s = 210 s (gateway path 135 + 10 + 45 s).
+Nominal maximum per read: 135 s + 60 s + 15 s = 210 s (gateway path 135 + 10 + 45 s;
+build wait 150 s of 10 s polls).
 The live load reads summary, then current, so 420 s at most; in practice current is a
 cache hit after a successful summary. No timeout was raised.
 
@@ -111,6 +114,23 @@ its existing 30 s cooldown and 150 s refresh budget (values unchanged), and expo
 through CORS. The page keeps the last failure as a fixed label (`timeout`, `network`,
 `unavailable`, `dependency_timeout`, `gateway`, `rate_limited`, `inconsistent`, ...)
 in `data-last-failure`, without bodies, headers or network details.
+
+## First visit with a cold backend (issue #106)
+
+- **Retained first (`cache=prefer`):** the first scoring reads of a visit (summary,
+  default first page, unfiltered network aggregate) carry `cache=prefer`. The backend
+  answers at once from the in-memory cache or a valid retained snapshot (24 h window,
+  declared `snapshot_state: "retained"`); without one it reads normally. Filtered
+  queries ignore the parameter. Refreshes never send it.
+- **Live follow-up:** a retained first answer is followed by exactly one normal
+  background read, which runs the organic build and replaces the data without a
+  reload; meanwhile the page shows "Snapshot conservato dal backend" and the source
+  age. If the follow-up fails, the retained data stay visible and declared as such.
+- **Archive, never "current":** data older than 24 h that did not come from the backend
+  (bundled, browser or page copy) are shown under an explicit "Dati recenti non
+  disponibili" notice (`role="alert"`, `data-archive="true"`), not as current data.
+- An older backend rejects `cache=prefer` with 422; the page repeats the read once
+  without it, so the release order of frontend and backend does not matter.
 
 ## Persisted retained snapshot (M3-3 part B)
 
@@ -129,9 +149,10 @@ spin-down still waits for the organic build.
   another model are not written). Watermarks more than 300 s in the future are rejected.
   The process also skips feeds it has already written or read, so a same-feed rebuild
   opens no connection.
-- **Reads (D1-a):** only on the failure, cooldown, concurrent-refresh and `cache=only`
-  paths, when memory has no retained snapshot; a failed or empty read is tried again
-  only on a later organic access, at least 30 s later.
+- **Reads:** on the failure, cooldown, concurrent-refresh, `cache=only` and
+  `cache=prefer` paths, when memory has no retained snapshot; a failed or empty read is
+  tried again only on a later access, at least 30 s later. (D1-a, 10/12, limited reads
+  to the first four paths; `cache=prefer` was added on 24/12 for the first visit.)
 - **Validation, fail-closed:** payload version, size (256 KiB), SHA-256 of the exact
   stored text, closed contract (no extra fields, at most 20 rows, no NaN/Infinity),
   header columns, model identity (manifest digest, feature contract, threshold),

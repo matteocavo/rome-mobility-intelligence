@@ -256,9 +256,27 @@ test('degraded banner separates snapshot capture time from the source feed water
  const snapshot={...JSON.parse(JSON.stringify(bundle).replaceAll(stamp,'2026-10-30T07:47:16Z')),capturedAt:'2026-10-30T09:58:53Z'};
  const app=await mount(snapshot,api({getCurrentPredictions:off,getSummary:off}));
  try {
+  // Older than the 24 h retained window and not from the backend: an explicit archive.
+  const alert=document.querySelector('[role="alert"][data-archive="true"]');
+  assert.ok(alert,'archive notice');
+  assert.match(alert.textContent,/Dati recenti non disponibili/);
+  assert.match(alert.textContent,/archivio del feed sorgente delle 30\/10\/2026, 08:47:16/);
+  assert.match(alert.textContent,/non descrive la situazione attuale/);
+  assert.doesNotMatch(alert.textContent,/ultimo snapshot validato/);
+ } finally {await app.close();}
+});
+
+test('degraded banner within 24 h separates snapshot capture time from the source feed watermark',async()=>{
+ const off=async()=>{throw new Error('offline');};
+ const feed=new Date(Date.now()-3600000), captured=new Date(Date.now()-1800000);
+ const snapshot={...JSON.parse(JSON.stringify(bundle).replaceAll(stamp,feed.toISOString())),capturedAt:captured.toISOString()};
+ const app=await mount(snapshot,api({getCurrentPredictions:off,getSummary:off}));
+ const local=d=>d.toLocaleString('it-IT',{timeZone:'Europe/Rome'});
+ try {
+  assert.equal(document.querySelector('[data-archive="true"]'),null);
   const text=[...document.querySelectorAll('[role="status"]')].map(x=>x.textContent).join(' ');
-  assert.match(text,/Snapshot acquisito il 30\/10\/2026, 10:58:53/);
-  assert.match(text,/feed sorgente delle 30\/10\/2026, 08:47:16/);
+  assert.ok(text.includes(`Snapshot acquisito il ${local(captured)}`));
+  assert.ok(text.includes(`feed sorgente delle ${local(feed)}`));
   assert.match(text,/non coincide con l'ora dei dati/);
  } finally {await app.close();}
 });
@@ -311,7 +329,9 @@ test('retained backend responses stay STALE and initial aggregate uses one reque
  const app=await mount(bundle,api({getSummary:async()=>({...summary(2),snapshot_state:'retained'}),
   getCurrentPredictions:async()=>{const r=current(2);r.data.snapshot_state='retained';return r;},
   getCurrentAggregate:async()=>{aggregateCalls++;return null;}}));
- try{assert.equal(app.views.HeroOverview.dataSource,'LKG');assert.equal(app.views.Header.dataStatus,'STALE');assert.equal(aggregateCalls,1);}
+ // One aggregate per load: the retained first answer, then its single live follow-up
+ // (which here answers retained again, so there is no further read).
+ try{await new Promise(r=>setTimeout(r,20));assert.equal(app.views.HeroOverview.dataSource,'LKG');assert.equal(app.views.Header.dataStatus,'STALE');assert.equal(aggregateCalls,2);}
  finally{await app.close();}
 });
 
@@ -392,7 +412,7 @@ test('snapshot warning banner is dismissible, persists across sections, returns 
  const mock=api({getCurrentPredictions:async()=>{throw new Error('offline');}});
  const app=await mount(bundle,mock,{saved});
  const close=()=>document.querySelector('button[aria-label="Chiudi avviso snapshot"],button[aria-label="Close snapshot notice"]');
- const shown=()=>/ultimo snapshot validato|last validated snapshot/.test(document.body.textContent);
+ const shown=()=>/ultimo snapshot validato|last validated snapshot|archivio|an archive/.test(document.body.textContent);
  try {
   assert.ok(shown());assert.equal(close().getAttribute('aria-label'),'Chiudi avviso snapshot');
   await act(async()=>{app.views.Header.setLanguage('en');});
@@ -504,4 +524,38 @@ test('retained-only backend (summary, default first page, unfiltered aggregate) 
   assert.equal(app.views.LineDetailView.aggregate,null,'no filtered aggregate is fabricated');
   assert.equal(app.views.TechnologySection.aggregate,retainedAggregate);
  } finally {await app.close();}
+});
+
+test('first read prefers the retained snapshot, then one live follow-up replaces it without reload',async()=>{
+ const summaryOptions=[],currentOptions=[],aggregateOptions=[];
+ const app=await mount(bundle,api({
+  getSummary:async(_p,options={})=>{summaryOptions.push(options);return options.prefer?{...summary(2),snapshot_state:'retained'}:summary(2);},
+  getCurrentPredictions:async(_l,_f,_p,_params,options={})=>{currentOptions.push(options);const r=current(2);if(options.prefer)r.data.snapshot_state='retained';return r;},
+  getCurrentAggregate:async(_params,options={})=>{aggregateOptions.push(options);return null;}}));
+ try{
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(summaryOptions.length,2,'retained first answer plus exactly one live follow-up');
+  assert.equal(summaryOptions[0].prefer,true);assert.ok(!summaryOptions[1].prefer);
+  assert.equal(currentOptions[0].prefer,true);assert.ok(!currentOptions[1].prefer);
+  assert.equal(aggregateOptions[0].prefer,true);assert.ok(!aggregateOptions[1].prefer);
+  assert.equal(app.views.HeroOverview.dataSource,'API');
+ }finally{await app.close();}
+});
+test('a live first answer needs no follow-up read',async()=>{
+ let calls=0;
+ const app=await mount(bundle,api({getSummary:async()=>{calls++;return summary(2);}}));
+ try{await new Promise(r=>setTimeout(r,20));assert.equal(calls,1);assert.equal(app.views.HeroOverview.dataSource,'API');}
+ finally{await app.close();}
+});
+test('a failed live follow-up keeps the retained data visible and declared as retained',async()=>{
+ let calls=0;
+ const app=await mount(bundle,api({
+  getSummary:async(_p,options={})=>{calls++;if(options.prefer)return {...summary(2),snapshot_state:'retained'};throw new Error('503');},
+  getCurrentPredictions:async()=>{const r=current(2);r.data.snapshot_state='retained';return r;}}));
+ try{
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(calls,2);assert.equal(app.views.HeroOverview.dataSource,'LKG');assert.equal(app.views.Header.dataStatus,'STALE');
+  assert.equal(document.querySelector('[data-archive="true"]'),null,'backend-retained data are not an archive');
+  assert.match(document.body.textContent,/Snapshot conservato dal backend/);
+ }finally{await app.close();}
 });

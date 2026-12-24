@@ -198,10 +198,18 @@ class PublicPopulation:
             "snapshot_state": "retained" if isinstance(snapshot, RetainedSnapshot) else "available"
         }
 
-    def _ensure(self, cache_only=False):
+    def _ensure(self, cache_only=False, *, prefer=False):
         cached = self._snapshot
         if cached is not None and time.monotonic() < min(self._expires, cached[2]):
             return cached
+        # prefer: a first browser read (`cache=prefer`). A valid retained snapshot is
+        # the immediate answer, so the first visitor never waits for the warehouse;
+        # the client then asks for live data with a normal read. Without a valid
+        # retained snapshot it behaves exactly like a normal read.
+        if prefer and not cache_only:
+            retained = self._fallback(cached)
+            if retained is not None:
+                return retained
         # cache_only: an automatic client re-read. It may return the in-memory cache or
         # the retained snapshot, but never starts a refresh, so it cannot cause a query.
         if (
@@ -485,8 +493,8 @@ class PublicPopulation:
             return max(1, min(REFRESH_BUDGET_SECONDS, math.ceil(remaining)))
         return None
 
-    def summary(self, cache_only=False):
-        snapshot = self._ensure(cache_only)
+    def summary(self, cache_only=False, prefer=False):
+        snapshot = self._ensure(cache_only, prefer=prefer)
         summary = snapshot[1]
         return summary.model_copy(
             update={
@@ -510,8 +518,11 @@ class PublicPopulation:
         ):
             raise DataAccessError("Route mode metadata unavailable")
 
-    def aggregate(self, query, cache_only=False):
-        snapshot = self._ensure(cache_only)
+    def aggregate(self, query, cache_only=False, prefer=False):
+        # A retained snapshot answers only the unfiltered aggregate: never prefer it
+        # for a filtered query (that would turn a normal read into a 503).
+        prefer = prefer and query.model_dump() == type(query)().model_dump()
+        snapshot = self._ensure(cache_only, prefer=prefer)
         if isinstance(snapshot, RetainedSnapshot):
             # Only the unfiltered network aggregate of the same build, as computed
             # from its full population; filtered aggregates stay unavailable.
@@ -528,8 +539,9 @@ class PublicPopulation:
             datetime.now(timezone.utc),
         )
 
-    def page(self, query, cache_only=False):
-        snapshot = self._ensure(cache_only)
+    def page(self, query, cache_only=False, prefer=False):
+        prefer = prefer and query.model_dump() == PageQuery().model_dump()
+        snapshot = self._ensure(cache_only, prefer=prefer)
         if isinstance(snapshot, RetainedSnapshot):
             if query.model_dump() != PageQuery().model_dump():
                 raise DataAccessError("Retained snapshot supports only the default first page")
