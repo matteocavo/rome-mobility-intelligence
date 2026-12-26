@@ -73,6 +73,10 @@ async function mount(snapshot, apiMock, options = {}) {
 const deferred = () => { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b; }); return {promise,resolve,reject}; };
 const current = count => ({data:{predictions:Array.from({length:count},()=>({...row})),source_watermark:stamp,prediction_generated_at:stamp,threshold:.35},pagination:{total:count,page:1,page_size:20,total_pages:1}});
 const summary = count => ({...bundle.summary,scored_count:count});
+// A bundle inside the 24 h window: shown at once while the live read runs (older
+// data are covered by the issue #106 loading-state tests at the end of this file).
+const recentBundle = () => { const feed=new Date(Date.now()-3600000).toISOString();
+  return {...JSON.parse(JSON.stringify(bundle).replaceAll(stamp,feed)),capturedAt:new Date(Date.now()-1800000).toISOString()}; };
 const api = overrides => ({ getRoutes:async()=>[],getSummary:async()=>summary(2),getCurrentPredictions:async()=>current(2),
  getCurrentAggregate:async()=>null,getHistoryAggregate:async()=>null,getHistory:async()=>({data:{predictions:[]},pagination:{total:0,page:1,page_size:20,total_pages:1}}),...overrides });
 
@@ -284,7 +288,7 @@ test('degraded banner within 24 h separates snapshot capture time from the sourc
 
 test('cold scoring does not block LKG or independent Neon history and reachable API',async()=>{
  const pending=deferred();let historyCalls=0,currentCalls=0;
- const app=await mount(bundle,api({getSummary:()=>pending.promise,getCurrentPredictions:async()=>{currentCalls++;return current(2);},
+ const app=await mount(recentBundle(),api({getSummary:()=>pending.promise,getCurrentPredictions:async()=>{currentCalls++;return current(2);},
    getHistory:async()=>{historyCalls++;return {data:{predictions:[]},pagination:{total:0,page:1,page_size:20,total_pages:1}};}}));
  try {
   assert.equal(app.views.HeroOverview.predictionCount,1);assert.equal(app.views.HeroOverview.dataSource,'LKG');
@@ -354,14 +358,16 @@ test('browser snapshot is available before APIs; expired snapshot falls back to 
  finally{await first.close();}
  saved.capturedAt=new Date(Date.now()-90000000).toISOString();
  const second=await mount(bundle,api({getSummary:()=>pending.promise}),{saved});
- try{assert.equal(second.views.HeroOverview.predictionCount,1);assert.match(document.body.textContent,/Snapshot LKG distribuito/);}
+ // The expired browser copy falls back to the bundled snapshot, which is older than 24 h:
+ // while the live read runs it is not shown, the page shows the loading state instead.
+ try{assert.ok(document.querySelector('[data-fresh-loading="true"]'));assert.equal(second.views.HeroOverview,undefined);assert.doesNotMatch(document.body.textContent,/Snapshot LKG distribuito/);}
  finally{await second.close();}
 });
 
 
 test('filters queued during scoring wait execute once after the active read completes',async()=>{
  const pending=deferred(),queries=[];
- const app=await mount(bundle,api({getSummary:()=>pending.promise,getCurrentPredictions:async(_n,_f,_p,params)=>{queries.push(params.query??'');return current(2);}}));
+ const app=await mount(recentBundle(),api({getSummary:()=>pending.promise,getCurrentPredictions:async(_n,_f,_p,params)=>{queries.push(params.query??'');return current(2);}}));
  try{
   await app.searchCurrent('first');await app.searchCurrent('latest');assert.equal(queries.length,0);
   await act(async()=>pending.resolve(summary(2)));
@@ -423,7 +429,10 @@ test('snapshot warning banner is dismissible, persists across sections, returns 
   assert.equal(shown(),false);
   assert.ok(app.views.Header.dataStatus);assert.notEqual(app.views.Header.apiReachable,undefined);
   const okCurrent=mock.getCurrentPredictions;
-  mock.getCurrentPredictions=api().getCurrentPredictions;
+  // A new validated population inside the 24 h window (older data get the permanent archive notice).
+  const recentLive=JSON.parse(JSON.stringify(current(2)).replaceAll(stamp,feed));
+  mock.getSummary=async()=>JSON.parse(JSON.stringify(summary(2)).replaceAll(stamp,feed));
+  mock.getCurrentPredictions=async()=>JSON.parse(JSON.stringify(recentLive));
   await new Promise(r=>setTimeout(r,20));
   await app.refresh();
   mock.getCurrentPredictions=okCurrent;
@@ -558,4 +567,108 @@ test('a failed live follow-up keeps the retained data visible and declared as re
   assert.equal(document.querySelector('[data-archive="true"]'),null,'backend-retained data are not an archive');
   assert.match(document.body.textContent,/Snapshot conservato dal backend/);
  }finally{await app.close();}
+});
+
+// Issue #106: a first visit must never show data older than 24 h as if they were current,
+// while the service starts (container wake-up) or builds after an expired retained snapshot.
+const octoberBundle={...JSON.parse(JSON.stringify(bundle).replaceAll(stamp,'2026-10-30T07:47:16Z')),capturedAt:'2026-10-30T09:58:53Z'};
+const freshLoading=()=>document.querySelector('[role="status"][data-fresh-loading="true"]');
+
+test('service starting: archived bundle is hidden behind a loading state with progress, in Italian and English',async()=>{
+ const pending=deferred();
+ const app=await mount(octoberBundle,api({getSummary:()=>pending.promise,getRoutes:()=>new Promise(()=>{}),getHistory:()=>new Promise(()=>{})}));
+ try {
+  const panel=freshLoading();
+  assert.ok(panel,'loading state');
+  assert.match(panel.textContent,/Sto caricando i dati più recenti/);
+  // Indeterminate bar (no fake percentage) plus an elapsed-seconds counter.
+  const bar=panel.querySelector('[role="progressbar"]');
+  assert.equal(bar.hasAttribute('aria-valuenow'),false);
+  assert.ok(bar.querySelector('.rmi-indeterminate'));
+  assert.match(panel.textContent,/\d+ s trascorsi/);
+  // No October numbers and no archive notice while loading.
+  assert.equal(app.views.HeroOverview,undefined);assert.equal(app.views.LivePredictions,undefined);
+  assert.equal(document.querySelector('[data-archive="true"]'),null);
+  assert.doesNotMatch(document.body.textContent,/Snapshot LKG distribuito|30\/10\/2026/);
+  await act(async()=>{app.views.Header.setLanguage('en');});
+  assert.match(freshLoading().textContent,/Loading the most recent data/);
+  assert.equal(freshLoading().querySelector('[role="progressbar"]').getAttribute('aria-label'),'Loading in progress');
+  assert.match(freshLoading().textContent,/\d+ s elapsed/);
+ } finally {await app.close();}
+});
+
+test('service active with expired retained snapshot: loading state until the build answers, then live data',async()=>{
+ const pending=deferred();
+ const app=await mount(octoberBundle,api({getSummary:()=>pending.promise}));
+ try {
+  // Routes and history answer (service reachable), the summary waits for the build.
+  assert.equal(app.views.Header.apiReachable,true);
+  assert.ok(freshLoading());assert.equal(app.views.HeroOverview,undefined);
+  await act(async()=>pending.resolve(summary(2)));
+  assert.equal(freshLoading(),null);
+  assert.equal(app.views.HeroOverview.dataSource,'API');assert.equal(app.views.HeroOverview.predictionCount,2);
+  assert.equal(document.querySelector('[data-archive="true"]'),null);
+ } finally {await app.close();}
+});
+
+test('a retained backend answer ends the loading state and is not shown as an archive',async()=>{
+ const pending=deferred();
+ const app=await mount(octoberBundle,api({getSummary:()=>pending.promise,
+   getCurrentPredictions:async()=>{const value=current(2);value.data.snapshot_state='retained';return value;}}));
+ try {
+  assert.ok(freshLoading());
+  await act(async()=>pending.resolve({...summary(2),snapshot_state:'retained'}));
+  await act(async()=>{await new Promise(r=>setTimeout(r,10));});
+  assert.equal(freshLoading(),null);
+  assert.equal(app.views.HeroOverview.dataSource,'LKG');
+  assert.equal(document.querySelector('[data-archive="true"]'),null);
+ } finally {await app.close();}
+});
+
+test('archive with its notice appears only when the live read really fails, also when the service is unreachable',async()=>{
+ for (const reachable of [true,false]) {
+  const pending=deferred(), off=async()=>{throw new Error('offline');};
+  const mock=api(reachable?{getSummary:()=>pending.promise}:{getSummary:()=>pending.promise,getRoutes:off,getHistory:off});
+  const app=await mount(octoberBundle,mock);
+  try {
+   assert.ok(freshLoading(),String(reachable));
+   await act(async()=>pending.reject(new Error('offline')));
+   assert.equal(freshLoading(),null,String(reachable));
+   const alert=document.querySelector('[role="alert"][data-archive="true"]');
+   assert.ok(alert,`archive notice (reachable=${reachable})`);
+   assert.match(alert.textContent,/Dati recenti non disponibili/);
+   assert.equal(app.views.HeroOverview.dataSource,'LKG');
+   // Refresh after the failure: loading state again, never the archive numbers as current.
+   const again=deferred(); mock.getSummary=()=>again.promise;
+   await act(async()=>{app.views.Header.onRefresh();});
+   assert.ok(freshLoading(),`loading on refresh (reachable=${reachable})`);
+  } finally {await app.close();}
+ }
+});
+
+test('a snapshot within 24 h is shown at once, without the loading state',async()=>{
+ const feed=new Date(Date.now()-3600000), captured=new Date(Date.now()-1800000);
+ const recent={...JSON.parse(JSON.stringify(bundle).replaceAll(stamp,feed.toISOString())),capturedAt:captured.toISOString()};
+ const pending=deferred();
+ const app=await mount(recent,api({getSummary:()=>pending.promise}));
+ try {
+  assert.equal(freshLoading(),null);
+  assert.equal(app.views.HeroOverview.predictionCount,1);assert.equal(app.views.HeroOverview.dataSource,'LKG');
+ } finally {await app.close();}
+});
+
+test('the archive notice is permanent while data older than 24 h are on screen',async()=>{
+ const off=async()=>{throw new Error('offline');};
+ const app=await mount(octoberBundle,api({getSummary:off,getCurrentPredictions:off}));
+ try {
+  const notice=()=>document.querySelector('[role="alert"][data-archive="true"]');
+  assert.ok(notice());
+  // No close control, in either language, and it survives navigation.
+  assert.equal(notice().querySelector('button'),null);
+  await act(async()=>{app.views.Header.setLanguage('en');});
+  assert.ok(notice());assert.equal(notice().querySelector('button'),null);
+  assert.match(notice().textContent,/Recent data are not available right now/);
+  await act(async()=>{app.views.Header.onNavigate('map');});
+  assert.ok(notice());
+ } finally {await app.close();}
 });

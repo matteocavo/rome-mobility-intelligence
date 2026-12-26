@@ -10,7 +10,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 // Render the actual App with real React hooks and validator. Only child views
 // and API transport are replaced, in an isolated compiled copy; no source data changes.
 const root = resolve('.');
-const stamp = '2026-10-29T06:00:00Z';
+// Inside the 24 h window: a bundle older than that is not rendered while the first
+// live read runs (issue #106; see app-hydration.test.mjs).
+const stamp = new Date(Date.now() - 3600000).toISOString();
 const row = { observation_id: 'obs-1', route_id: '64', stop_id: '70031', threshold: .35,
   major_delay_probability: .6, predicted_major_delay: true, source_watermark: stamp };
 const bundle = {

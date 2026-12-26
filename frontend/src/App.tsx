@@ -120,10 +120,14 @@ export function App() {
   const serviceReachable = routesOk === true || historyOk === true || backendOnline;
 
   const [loading, setLoading] = useState<boolean>(!initialSnapshot);
-  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  // With a snapshot the first live read starts in background at mount: start in the
+  // refreshing state, so the first frame never renders archived data as current.
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(!!initialSnapshot);
   const [isFallback, setIsFallback] = useState<boolean>(false);
   const [isWaking, setIsWaking] = useState<boolean>(false);
   const [wakingMessage, setWakingMessage] = useState<string>('');
+  // Elapsed seconds of the loading state shown instead of archived data (UI only).
+  const [freshWaitSeconds, setFreshWaitSeconds] = useState(0);
 
   const emptyPage: PageInfo = {unknown:true,total:0,page:1,page_size:20,total_pages:1};
   const [currentPageInfo,setCurrentPageInfo]=useState<PageInfo>(initialSnapshot ? {source_route_count: initialSnapshot.current.source_route_count, total: initialSnapshot.current.total, page: initialSnapshot.current.page, page_size: initialSnapshot.current.page_size, total_pages: initialSnapshot.current.total_pages} : emptyPage);
@@ -304,9 +308,22 @@ export function App() {
   const liveScoringFailed = error || currentError;
   const degraded = liveScoringFailed && serviceReachable;
   // Data older than the backend's 24 h retained window that did not come from the
-  // backend (bundled, browser or page copy): shown as an archive, never as current.
-  const archived = dataSource === 'LKG' && snapshotOrigin !== 'backend' && snapshotOrigin !== 'API' &&
+  // backend (bundled, browser or page copy). While the live read is still running
+  // (service start, retained snapshot check, build wait) they are not shown at all:
+  // the page shows a loading state instead. Only when the read really fails are
+  // they shown, as an explicit archive, never as current data.
+  const outsideWindow = dataSource === 'LKG' && snapshotOrigin !== 'backend' && snapshotOrigin !== 'API' &&
     !!networkSummary?.source_watermark && computeSourceAge(networkSummary.source_watermark, freshnessNow) > 86400;
+  const awaitingFresh = outsideWindow && !liveScoringFailed && (loading || isRefreshing || isWaking || currentLoading);
+  // Shown whenever such data are on screen (after a failed read), and not dismissible.
+  const archived = outsideWindow && !awaitingFresh;
+  useEffect(()=>{
+    if(!awaitingFresh){setFreshWaitSeconds(0);return;}
+    const started=Date.now();
+    setFreshWaitSeconds(0);
+    const timer=setInterval(()=>setFreshWaitSeconds(Math.floor((Date.now()-started)/1000)),1000);
+    return ()=>clearInterval(timer);
+  },[awaitingFresh]);
   const freshness = classifyFreshness({ watermark: networkSummary?.source_watermark,
     source: dataSource, receivedAt: lastValidatedAt, now: freshnessNow });
   return (
@@ -331,7 +348,17 @@ export function App() {
         isRefreshing={isRefreshing}
       />
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 space-y-6" data-last-failure={lastFailure ?? undefined}>
-        {networkSummary && dismissedInfoBanner !== `${snapshotOrigin}|${error}` && <div role="status" className="relative rounded-xl border border-[#E5E7EB] bg-white p-3 pr-10 text-sm text-[#4B5563]">
+        {awaitingFresh && <div role="status" aria-live="polite" data-fresh-loading="true" className="rounded-xl border border-[#E5E7EB] bg-white p-6 text-[#111827]">
+          <p className="text-lg font-semibold">{language==='it' ? 'Sto caricando i dati più recenti…' : 'Loading the most recent data…'}</p>
+          <p className="mt-1 text-sm text-[#4B5563]">{language==='it'
+            ? 'Il servizio dati si sta avviando o sta preparando lo snapshot corrente. Di solito serve meno di un minuto; la pagina si aggiorna da sola.'
+            : 'The data service is starting or preparing the current snapshot. This usually takes less than a minute; the page updates by itself.'}</p>
+          {/* Indeterminate: no aria-valuenow, the build duration is not known in advance. */}
+          <div role="progressbar" aria-label={language==='it' ? 'Caricamento in corso' : 'Loading in progress'}
+            className="mt-4 h-2 w-full overflow-hidden rounded-full bg-[#F3F4F6]"><div className="rmi-indeterminate h-full rounded-full bg-[#8E001C]"/></div>
+          <p className="mt-2 text-xs text-[#6B7280]" data-fresh-elapsed={freshWaitSeconds}>{language==='it' ? `${freshWaitSeconds} s trascorsi` : `${freshWaitSeconds} s elapsed`}</p>
+        </div>}
+        {!awaitingFresh && networkSummary && dismissedInfoBanner !== `${snapshotOrigin}|${error}` && <div role="status" className="relative rounded-xl border border-[#E5E7EB] bg-white p-3 pr-10 text-sm text-[#4B5563]">
           <button type="button" onClick={() => setDismissedInfoBanner(`${snapshotOrigin}|${error}`)}
             aria-label={language==='it' ? 'Chiudi banner informativo' : 'Close information banner'}
             className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded text-[#6B7280] hover:text-[#111827] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8E001C]"><span aria-hidden="true">×</span></button>
@@ -344,10 +371,10 @@ export function App() {
           <p>{t.states.unavailable}. {language === 'it' ? 'Nessun dato dimostrativo viene mostrato.' : 'No synthetic data is shown.'}</p>
           <button type="button" onClick={() => loadData(true, false)} className="underline">{language === 'it' ? 'Riprova' : 'Retry'}</button>
         </div>}
-        {degraded && dataSource === 'LKG' && lastValidatedAt && dismissedLkgBanner !== `${snapshotOrigin}|${error}|${currentError}|${lastValidatedAt}` && <div role={archived ? 'alert' : 'status'} data-archive={archived ? 'true' : undefined} className="relative bg-white border border-[#FFB300] rounded-xl p-3 pr-10 text-sm text-[#4B5563]">
-          <button type="button" onClick={() => setDismissedLkgBanner(`${snapshotOrigin}|${error}|${currentError}|${lastValidatedAt}`)}
+        {(degraded || archived) && dataSource === 'LKG' && lastValidatedAt && (archived || dismissedLkgBanner !== `${snapshotOrigin}|${error}|${currentError}|${lastValidatedAt}`) && <div role={archived ? 'alert' : 'status'} data-archive={archived ? 'true' : undefined} className={`relative bg-white border border-[#FFB300] rounded-xl p-3 text-sm text-[#4B5563] ${archived ? '' : 'pr-10'}`}>
+          {!archived && <button type="button" onClick={() => setDismissedLkgBanner(`${snapshotOrigin}|${error}|${currentError}|${lastValidatedAt}`)}
             aria-label={language==='it' ? 'Chiudi avviso snapshot' : 'Close snapshot notice'}
-            className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded text-[#6B7280] hover:text-[#111827] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8E001C]"><span aria-hidden="true">×</span></button>
+            className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded text-[#6B7280] hover:text-[#111827] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#8E001C]"><span aria-hidden="true">×</span></button>}
           {archived ? (language === 'it'
             ? `Dati recenti non disponibili in questo momento. Quello che vedi è un archivio${networkSummary?.source_watermark ? ` del feed sorgente delle ${new Date(networkSummary.source_watermark).toLocaleString('it-IT',{timeZone:'Europe/Rome'})}` : ''}: non descrive la situazione attuale. Riprova tra qualche minuto con il pulsante Aggiorna.`
             : `Recent data are not available right now. What you see is an archive${networkSummary?.source_watermark ? ` of the source feed as of ${new Date(networkSummary.source_watermark).toLocaleString('en-GB',{timeZone:'Europe/Rome'})}` : ''}: it does not describe the current situation. Try again in a few minutes with the Refresh button.`)
@@ -356,6 +383,7 @@ export function App() {
             : `Current predictions are temporarily unavailable: the last validated snapshot is shown. Snapshot captured on ${new Date(lastValidatedAt).toLocaleString('en-GB',{timeZone:'Europe/Rome'})}${networkSummary?.source_watermark ? `; the data refer to the source feed as of ${new Date(networkSummary.source_watermark).toLocaleString('en-GB',{timeZone:'Europe/Rome'})}` : ''}. The capture time is not the time of the data. This is not real-time data.`}
         </div>}
         {!currentLoading && !currentError && !loading && !error && currentPredictions.length === 0 && <p role="status">{t.states.noCurrentData}</p>}
+        {!awaitingFresh && <>
         <HeroOverview
           freshness={freshness}
           dataSource={dataSource}
@@ -437,6 +465,7 @@ export function App() {
           t={t}
           language={language}
         />
+        </>}
         <HistoricalAnalytics language={language}/>
         <HistorySection
           source={historySource}
