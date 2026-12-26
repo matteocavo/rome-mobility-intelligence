@@ -69,3 +69,17 @@ body {
   line-height: 1.4;
   font-size: 12px;
 }
+
+/* Indeterminate loading bar (issue #106): no fake percentage. Static when the
+   user prefers reduced motion. */
+.rmi-indeterminate {
+  width: 35%;
+  animation: rmi-indeterminate 1.4s ease-in-out infinite;
+}
+@keyframes rmi-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(290%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rmi-indeterminate { animation: none; width: 100%; opacity: 0.35; }
+}
