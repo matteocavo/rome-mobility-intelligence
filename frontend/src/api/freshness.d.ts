@@ -11,3 +11,7 @@ export function classifyFreshness(input: {
   now?: number;
 }): Freshness;
 export function nextFreshnessCheck(watermark?: string | null, now?: number): number;
+export type AgeTone = 'operational' | 'aging' | 'expired' | 'unavailable';
+export const AGE_OPERATIONAL_MAX_SECONDS: number;
+export const AGE_RETAINED_MAX_SECONDS: number;
+export function ageTone(ageSeconds: number): AgeTone;

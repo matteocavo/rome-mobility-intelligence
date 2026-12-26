@@ -16,6 +16,20 @@ export function classifyFreshness({ watermark, source, receivedAt, now = Date.no
   return { status: ageSeconds <= LIVE_MAX_AGE_SECONDS ? 'LIVE' : 'DELAYED', ageSeconds };
 }
 
+// Colour band of the source-feed age counter. It is presentation only and does
+// not change the freshness status: green marks the normal operational refresh
+// window (not realtime), orange up to the 24 h retained window, red beyond it.
+// Boundaries are inclusive in the lower band.
+export const AGE_OPERATIONAL_MAX_SECONDS = DELAYED_MAX_AGE_SECONDS;
+export const AGE_RETAINED_MAX_SECONDS = 86400;
+
+export function ageTone(ageSeconds) {
+  if (typeof ageSeconds !== 'number' || !Number.isFinite(ageSeconds) || ageSeconds < 0) return 'unavailable';
+  if (ageSeconds <= AGE_OPERATIONAL_MAX_SECONDS) return 'operational';
+  if (ageSeconds <= AGE_RETAINED_MAX_SECONDS) return 'aging';
+  return 'expired';
+}
+
 // Wake at a state boundary as well as on the regular local age update.
 // This timer performs no network request.
 export function nextFreshnessCheck(watermark, now = Date.now()) {

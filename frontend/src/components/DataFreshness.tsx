@@ -9,6 +9,14 @@ export const freshnessColors = {
   UNAVAILABLE: 'bg-[#FDF2F4] text-[#8E001C] border-[#F2C8D0]',
 };
 
+// Text colours of the source-feed age counter, from the same palette.
+export const ageToneColors = {
+  operational: 'text-[#065F46]',
+  aging: 'text-[#9A3412]',
+  expired: 'text-[#8E001C]',
+  unavailable: 'text-[#6B7280]',
+};
+
 interface Props {
   freshness: Freshness;
   source: DataSource;

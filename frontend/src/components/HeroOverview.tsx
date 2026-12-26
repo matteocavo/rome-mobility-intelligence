@@ -1,8 +1,8 @@
 import React from 'react';
 import { Clock, Info, AlertTriangle, Layers, Gauge, Activity } from 'lucide-react';
 import { Translations, Language } from '../i18n/translations';
-import { DataFreshness, freshnessColors } from './DataFreshness';
-import type { DataSource, Freshness } from '../api/freshness.js';
+import { DataFreshness, freshnessColors, ageToneColors } from './DataFreshness';
+import { ageTone, type DataSource, type Freshness } from '../api/freshness.js';
 
 interface HeroOverviewProps {
   freshness?: Freshness;
@@ -47,6 +47,8 @@ export const HeroOverview: React.FC<HeroOverviewProps> = ({
     if (mins === 0) return `${sign}${secs}s`;
     return `${sign}${mins}m ${secs}s`;
   };
+
+  const counterTone = ageTone(freshness.ageSeconds);
 
   const formatMinutesAgo = (seconds: number) => {
     if (seconds < 60) return t.hero.updatedJustNow;
@@ -193,7 +195,8 @@ export const HeroOverview: React.FC<HeroOverviewProps> = ({
             </div>
           </div>
           <div className="my-1">
-            <span className="text-2xl sm:text-3xl font-extrabold font-mono whitespace-nowrap text-[#111827]">
+            <span data-age-tone={counterTone}
+              className={`text-2xl sm:text-3xl font-extrabold font-mono whitespace-nowrap ${ageToneColors[counterTone]}`}>
               {Number.isFinite(freshness.ageSeconds) ? `${Math.floor(freshness.ageSeconds / 60)}m ${Math.floor(freshness.ageSeconds % 60)}s` : '—'}
             </span>
             <span className="text-xs text-[#6B7280] font-normal ml-1.5">
