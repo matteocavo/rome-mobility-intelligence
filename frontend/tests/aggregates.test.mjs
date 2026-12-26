@@ -21,7 +21,7 @@ function compile(folder) {
   }
 }
 compile('');
-for (const rel of ['api/snapshotSchema.js','data/snapshot.json']) { const src=join(root,'src',rel); const dst=join(temporary,rel); mkdirSync(dirname(dst),{recursive:true}); writeFileSync(dst,readFileSync(src)); }
+for (const rel of ['api/snapshotSchema.js','api/freshness.js','data/snapshot.json']) { const src=join(root,'src',rel); const dst=join(temporary,rel); mkdirSync(dirname(dst),{recursive:true}); writeFileSync(dst,readFileSync(src)); }
 // Leaflet needs a browser; the map is irrelevant to these semantic checks.
 writeFileSync(join(temporary,'components/RouteMap.js'),"export const RouteMap=()=>null;");
 const React = await import('react');
