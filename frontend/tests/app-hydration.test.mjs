@@ -48,6 +48,8 @@ async function mount(snapshot, apiMock, options = {}) {
       if (specifier === './api/snapshotStore.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/snapshotStore.js')).href);
       if (specifier === './api/snapshotSchema.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/snapshotSchema.js')).href);
       if (specifier === './api/freshness.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/freshness.js')).href);
+      // Real retry policy; tests may shorten its delays with globalThis.__rmiRetryScale.
+      if (specifier === './api/liveRetry.js') return `import * as __lr from '${pathToFileURL(join(root, 'src/api/liveRetry.js')).href}'; const __s = globalThis.__rmiRetryScale ?? 1; const { backendIdle, mayHaveReachedBackend, isTransient, rereadMode } = __lr; const VISIBLE_WAIT_MS = __lr.VISIBLE_WAIT_MS * __s; const AUTO_RETRY_BUDGET_MS = __lr.AUTO_RETRY_BUDGET_MS * __s; const RETURN_READ_BUDGET_MS = __lr.RETURN_READ_BUDGET_MS * __s; const autoRetryPlan = (f, a, st = {}) => { const p = __lr.autoRetryPlan(f, a, {...st, elapsedMs: (st.elapsedMs ?? 0) / __s}); return p === null ? null : {...p, delay: p.delay * __s}; };`;
       if (specifier === './api/modelInfo') return 'const DOCUMENTED_MODEL_INFO = {};';
       if (specifier === './data/snapshot.json') return `const bundledSnapshotRaw = ${JSON.stringify(snapshot)};`;
       if (specifier === './i18n/translations') return `const translations = {it:{states:{unavailable:'Unavailable'}},en:{states:{unavailable:'Unavailable'}}};`;
@@ -314,7 +316,8 @@ test('history page and aggregate run sequentially, never in parallel',async()=>{
 test('history page failure is explicit (never an empty archive) and recovers on the next read',async()=>{
  let calls=0;
  const ok={data:{predictions:[{...row}]},pagination:{total:1,page:1,page_size:20,total_pages:1}};
- const app=await mount(bundle,api({getHistory:async()=>{if(++calls===1)throw new Error('503');return ok;}}));
+ // Live scoring fails too, so the one-shot re-read after the service answers does not apply.
+ const app=await mount(bundle,api({getSummary:async()=>{throw new Error('offline');},getHistory:async()=>{if(++calls===1)throw new Error('503');return ok;}}));
  try{
   assert.equal(app.views.HistorySection.error,true);assert.equal(app.views.HistorySection.loading,false);
   assert.equal(app.views.HistorySection.pageInfo.total,0);
@@ -402,8 +405,9 @@ test('info banner is dismissible, stays closed across sections, reappears on rel
   assert.equal(app.views.Header.backendOnline,true);
   mock.getCurrentPredictions=async()=>{throw new Error('offline');};
   await app.refresh();
-  assert.match(document.body.textContent,/Update failed|Aggiornamento non riuscito/);
-  assert.ok(close());
+  // A new error is never hidden: either the banner returns, or (archive data) the archive notice says it.
+  assert.match(document.body.textContent,/Update failed|Aggiornamento non riuscito|Recent data are not available|Dati recenti non disponibili/);
+  assert.ok(close() || document.querySelector('[role="alert"][data-archive="true"]'));
  } finally {await app.close();}
  const reloaded=await mount(bundle,api());
  try { assert.ok(document.querySelector('button[aria-label^="Chiudi banner"]')); } finally {await reloaded.close();}
@@ -574,28 +578,48 @@ test('a failed live follow-up keeps the retained data visible and declared as re
 const octoberBundle={...JSON.parse(JSON.stringify(bundle).replaceAll(stamp,'2026-10-30T07:47:16Z')),capturedAt:'2026-10-30T09:58:53Z'};
 const freshLoading=()=>document.querySelector('[role="status"][data-fresh-loading="true"]');
 
-test('service starting: archived bundle is hidden behind a loading state with progress, in Italian and English',async()=>{
+test('service starting: compact updating message, no progress bar or seconds counter, IT and EN; history stays visible',async()=>withRetryScale(async()=>{
  const pending=deferred();
  const app=await mount(octoberBundle,api({getSummary:()=>pending.promise,getRoutes:()=>new Promise(()=>{}),getHistory:()=>new Promise(()=>{})}));
  try {
   const panel=freshLoading();
-  assert.ok(panel,'loading state');
-  assert.match(panel.textContent,/Sto caricando i dati più recenti/);
-  // Indeterminate bar (no fake percentage) plus an elapsed-seconds counter.
-  const bar=panel.querySelector('[role="progressbar"]');
-  assert.equal(bar.hasAttribute('aria-valuenow'),false);
-  assert.ok(bar.querySelector('.rmi-indeterminate'));
-  assert.match(panel.textContent,/\d+ s trascorsi/);
-  // No October numbers and no archive notice while loading.
+  assert.ok(panel,'updating state');assert.equal(panel.getAttribute('role'),'status');assert.equal(panel.getAttribute('aria-live'),'polite');
+  assert.match(panel.textContent,/Aggiornamento dei dati in corso\. L'avvio del servizio può richiedere alcuni minuti; la pagina si aggiorna da sola\./);
+  // No simulated progress: no progress bar, no elapsed counter anywhere.
+  assert.equal(document.querySelector('[role="progressbar"]'),null);
+  assert.doesNotMatch(document.body.textContent,/\d+ ?s (trascorsi|elapsed)|\(\d+s\)/);
+  // The spinning icon honours prefers-reduced-motion.
+  assert.match(panel.querySelector('svg').getAttribute('class'),/motion-safe:animate-spin/);
+  // No October numbers and no archive notice while updating; other sections stay mounted.
   assert.equal(app.views.HeroOverview,undefined);assert.equal(app.views.LivePredictions,undefined);
+  assert.ok(app.views.HistorySection);assert.ok(app.views.TechnologySection);
   assert.equal(document.querySelector('[data-archive="true"]'),null);
   assert.doesNotMatch(document.body.textContent,/Snapshot LKG distribuito|30\/10\/2026/);
   await act(async()=>{app.views.Header.setLanguage('en');});
-  assert.match(freshLoading().textContent,/Loading the most recent data/);
-  assert.equal(freshLoading().querySelector('[role="progressbar"]').getAttribute('aria-label'),'Loading in progress');
-  assert.match(freshLoading().textContent,/\d+ s elapsed/);
+  assert.match(freshLoading().textContent,/Updating the data\. Starting the service can take a few minutes; the page updates by itself\./);
  } finally {await app.close();}
-});
+}, 1));
+test('after the visible limit of 40 s the page is usable: archive data with an explicit label, recovery continues, then live data replace it',async()=>withRetryScale(async()=>{
+ const { VISIBLE_WAIT_MS } = await import('../src/api/liveRetry.js');
+ assert.equal(VISIBLE_WAIT_MS,40000);
+ const pending=deferred();
+ const app=await mount(octoberBundle,api({getSummary:()=>pending.promise}));
+ try {
+  assert.ok(freshLoading());
+  await settle(60); // 40 s scaled ×0.001
+  assert.equal(freshLoading(),null);
+  const notice=document.querySelector('[data-archive="true"]');
+  assert.ok(notice);assert.equal(notice.getAttribute('role'),'alert');
+  assert.match(notice.textContent,/Dati recenti non ancora disponibili\. Quello che vedi è un archivio del feed sorgente delle .*non descrive la situazione attuale\. Il servizio si sta avviando: la pagina riprova in automatico/);
+  assert.ok(notice.querySelector('[data-recovering="true"]'));
+  assert.ok(app.views.HeroOverview);assert.equal(app.views.HeroOverview.dataSource,'LKG');
+  await act(async()=>{app.views.Header.setLanguage('en');});
+  assert.match(document.querySelector('[data-archive="true"]').textContent,/Recent data are not available yet\. What you see is an archive .*The service is starting: the page retries automatically/);
+  await act(async()=>pending.resolve(summary(2)));await settle(20);
+  assert.equal(document.querySelector('[data-archive="true"]'),null);
+  assert.equal(app.views.HeroOverview.dataSource,'API');assert.equal(app.views.HeroOverview.predictionCount,2);
+ } finally {await app.close();}
+}));
 
 test('service active with expired retained snapshot: loading state until the build answers, then live data',async()=>{
  const pending=deferred();
@@ -672,3 +696,307 @@ test('the archive notice is permanent while data older than 24 h are on screen',
   assert.ok(notice());
  } finally {await app.close();}
 });
+
+// Issue #106, cold start on 29/12: catalog and history time out (15 s) while the container
+// starts and were never read again; the header said "service unavailable" during the wait.
+test('catalog and history that failed during start-up are read again once when the live read succeeds',async()=>{
+ const summaryGate=deferred(); let routeCalls=0, historyCalls=0;
+ const ok={data:{predictions:[{...row}]},pagination:{total:1,page:1,page_size:20,total_pages:1}};
+ const app=await mount(bundle,api({
+   getSummary:async()=>{await summaryGate.promise;return summary(2);},
+   getRoutes:async()=>{if(++routeCalls===1)throw new Error('timeout');return [{route_id:'64'}];},
+   getHistory:async()=>{if(++historyCalls===1)throw new Error('timeout');return ok;},
+ }));
+ try{
+   assert.equal(routeCalls,1);assert.equal(historyCalls,1);
+   assert.equal(app.views.HistorySection.error,true);
+   // Live read still waiting: short timeouts do not mark the service as down.
+   assert.equal(app.views.Header.apiReachable,null);
+   await act(async()=>{summaryGate.resolve();});
+   await act(async()=>{});
+   assert.equal(app.views.Header.backendOnline,true);
+   assert.equal(routeCalls,2);assert.equal(historyCalls,2);
+   assert.equal(app.views.HistorySection.error,false);assert.equal(app.views.HistorySection.records.length,1);
+   assert.equal(app.views.Header.apiReachable,true);
+   // No polling: nothing else is read afterwards.
+   await act(async()=>{await new Promise(r=>setTimeout(r,50));});
+   assert.equal(routeCalls,2);assert.equal(historyCalls,2);
+ }finally{await app.close();}
+});
+test('without a successful live read nothing is read again, and a finished failed read marks the service unavailable',async()=>{
+ let routeCalls=0, historyCalls=0;
+ const app=await mount(bundle,api({
+   getSummary:async()=>{throw new Error('offline');},
+   getRoutes:async()=>{routeCalls++;throw new Error('timeout');},
+   getHistory:async()=>{historyCalls++;throw new Error('timeout');},
+ }));
+ try{
+   await act(async()=>{await new Promise(r=>setTimeout(r,50));});
+   assert.equal(routeCalls,1);assert.equal(historyCalls,1);
+   assert.equal(app.views.Header.backendOnline,false);
+   assert.equal(app.views.Header.apiReachable,false);
+ }finally{await app.close();}
+});
+
+// Issue #106: bounded automatic re-reads of the live read after a transient failure.
+const transient = failure => Object.assign(new Error(failure), { failure });
+const settle = ms => act(async()=>{await new Promise(r=>setTimeout(r,ms));});
+async function withRetryScale(run, scale=0.001){ globalThis.__rmiRetryScale=scale; try { await run(); } finally { delete globalThis.__rmiRetryScale; } }
+const archiveNotice = () => document.querySelector('[role="alert"][data-archive="true"]');
+
+// Calls in a cycle where every read fails at once: the first read plus every re-read that
+// starts before the wall-clock budget.
+async function expectedCycleCalls(){
+ const { AUTO_RETRY_DELAYS_MS, AUTO_RETRY_BUDGET_MS } = await import('../src/api/liveRetry.js');
+ let t=0,n=1; for(const d of AUTO_RETRY_DELAYS_MS){ if(t+d>=AUTO_RETRY_BUDGET_MS)break; t+=d;n++; } return n;
+}
+const appIdle = () => Object.assign(transient('unavailable'),{retryAfterMs:null,appUnavailable:true});
+test('retry policy: visible limit 40 s, wall-clock budget, never more than 30 s apart, at most one prefer re-read',async()=>{
+ const { autoRetryPlan, rereadMode, AUTO_RETRY_DELAYS_MS, AUTO_RETRY_BUDGET_MS, VISIBLE_WAIT_MS, IDLE_PREFER_DELAY_MS, mayHaveReachedBackend, backendIdle, isTransient } = await import('../src/api/liveRetry.js');
+ assert.equal(VISIBLE_WAIT_MS,40000);assert.equal(AUTO_RETRY_BUDGET_MS,240000);
+ assert.ok(AUTO_RETRY_DELAYS_MS.length>0 && AUTO_RETRY_DELAYS_MS.every(d=>d>0 && d<=30000));
+ assert.ok(AUTO_RETRY_DELAYS_MS.reduce((a,b)=>a+b,0)>=AUTO_RETRY_BUDGET_MS,'the budget, not the list, ends the cycle');
+ for (const failure of ['network','timeout','gateway','unavailable','dependency_timeout']) {
+   assert.equal(isTransient(failure),true);
+   assert.equal(autoRetryPlan(failure,AUTO_RETRY_DELAYS_MS.length),null);
+   assert.equal(autoRetryPlan(failure,0).delay,AUTO_RETRY_DELAYS_MS[0]);
+   // Request time counts: no re-read may start at or after the budget.
+   assert.equal(autoRetryPlan(failure,0,{elapsedMs:AUTO_RETRY_BUDGET_MS-AUTO_RETRY_DELAYS_MS[0]}),null);
+   assert.ok(autoRetryPlan(failure,0,{elapsedMs:AUTO_RETRY_BUDGET_MS-AUTO_RETRY_DELAYS_MS[0]-1}));
+   // Warehouse: without the idle proof every re-read is cache-only, network errors included.
+   assert.equal(autoRetryPlan(failure,0).cacheOnly,true);
+ }
+ for (const failure of ['aborted','rate_limited','http_error','invalid_response','query','inconsistent'])
+   assert.equal(autoRetryPlan(failure,0),null);
+ assert.equal(autoRetryPlan('network',-1),null);
+ assert.equal(mayHaveReachedBackend('network'),false);assert.equal(mayHaveReachedBackend('unavailable'),true);
+ // Idle proof: only the application's own 503 (exact detail) without Retry-After.
+ assert.equal(backendIdle(appIdle()),true);
+ assert.equal(backendIdle(Object.assign(transient('unavailable'),{retryAfterMs:null})),false,'proxy or unknown 503 body');
+ assert.equal(backendIdle(Object.assign(transient('unavailable'),{retryAfterMs:20000,appUnavailable:true})),false,'cooldown or build running');
+ assert.equal(backendIdle(Object.assign(transient('dependency_timeout'),{retryAfterMs:null,appUnavailable:true})),false);
+ assert.equal(rereadMode('unavailable',{idle:true}),'idle-prefer');
+ assert.equal(rereadMode('unavailable',{idle:true,idlePreferUsed:true}),'cache-only');
+ assert.equal(rereadMode('network',{}),'cache-only');
+ const idlePlan=autoRetryPlan('unavailable',3,{idle:true});
+ assert.equal(idlePlan.cacheOnly,false);assert.equal(idlePlan.delay,IDLE_PREFER_DELAY_MS);
+});
+test('a network error on the first read is retried automatically and the page recovers without reload',async()=>withRetryScale(async()=>{
+ const calls=[];
+ const app=await mount(octoberBundle,api({getSummary:async(_p,options)=>{calls.push(options);if(calls.length===1)throw transient('network');return summary(2);}}));
+ try{
+   assert.equal(calls.length,1);assert.ok(freshLoading());assert.equal(archiveNotice(),null);
+   await settle(400);
+   assert.equal(calls.length,2);
+   // A network error earns no prefer re-read: cache-only, which cannot start a build.
+   assert.equal(calls[1].cacheOnly,true);assert.notEqual(calls[1].prefer,true);
+   assert.equal(app.views.Header.backendOnline,true);assert.equal(freshLoading(),null);
+   assert.equal(app.views.HeroOverview.predictionCount,2);
+ }finally{await app.close();}
+}, 0.01));
+test('after a failure that may have reached the backend, re-reads are cache-only and start no build',async()=>withRetryScale(async()=>{
+ const calls=[];
+ const app=await mount(octoberBundle,api({getSummary:async(_p,options)=>{calls.push(options);
+   if(calls.length===1)throw Object.assign(transient('unavailable'),{retryAfterMs:20000}); // 503 in cooldown or while building
+   if(calls.length===2)throw transient('network');          // later network error: still cache-only
+   if(options.cacheOnly!==true)throw new Error('a re-read could start a build');
+   return Object.assign(summary(2),{});}}));
+ try{
+   await settle(120);
+   assert.ok(calls.length>=3);
+   assert.ok(calls.slice(1).every(o=>o.cacheOnly===true && o.prefer!==true));
+ }finally{await app.close();}
+}));
+test('a cache-only recovery that cannot succeed yet keeps the loading state and recovers once the build is ready',async()=>withRetryScale(async()=>{
+ let n=0;
+ const app=await mount(octoberBundle,api({getSummary:async()=>{n++;if(n<=3)throw transient('unavailable');return summary(2);}}));
+ try{ assert.ok(freshLoading()); await settle(150); assert.equal(n,4); assert.equal(app.views.Header.backendOnline,true); assert.equal(archiveNotice(),null); }
+ finally{await app.close();}
+}));
+test('attempts are finite: when they end, the archive notice is explicit, nothing keeps loading and nothing else is read',async()=>withRetryScale(async()=>{
+ let n=0;
+ const { AUTO_RETRY_DELAYS_MS } = await import('../src/api/liveRetry.js');
+ const off=async()=>{throw transient('network');};
+ const app=await mount(octoberBundle,api({getSummary:async()=>{n++;throw transient('network');},getRoutes:off,getHistory:off}));
+ try{
+   await settle(600);
+   assert.equal(n,await expectedCycleCalls());
+   assert.equal(freshLoading(),null);assert.ok(archiveNotice());
+   assert.equal(app.views.Header.backendOnline,false);assert.equal(app.views.Header.apiReachable,false);
+   await settle(300); assert.equal(n,await expectedCycleCalls());
+ }finally{await app.close();}
+}));
+test('after the attempts end, the network coming back or the tab returning triggers exactly one more read',async()=>withRetryScale(async()=>{
+ let n=0, healthy=false;
+ const { AUTO_RETRY_DELAYS_MS } = await import('../src/api/liveRetry.js');
+ const app=await mount(octoberBundle,api({getSummary:async()=>{n++;if(!healthy)throw transient('network');return summary(2);}}));
+ try{
+   await settle(600); const exhausted=await expectedCycleCalls(); assert.equal(n,exhausted);
+   healthy=true;
+   await act(async()=>{window.dispatchEvent(new window.Event('online'));});
+   await act(async()=>{window.dispatchEvent(new window.Event('online'));});
+   await settle(50);
+   assert.equal(n,exhausted+1);assert.equal(app.views.Header.backendOnline,true);assert.equal(archiveNotice(),null);
+ }finally{await app.close();}
+}));
+test('non-transient failures are not retried automatically',async()=>withRetryScale(async()=>{
+ let n=0;
+ const app=await mount(octoberBundle,api({getSummary:async()=>{n++;throw transient('http_error');}}));
+ try{ await settle(200); assert.equal(n,1); assert.ok(archiveNotice()); }
+ finally{await app.close();}
+}));
+test('a manual refresh replaces the scheduled re-read, and unmount cancels it',async()=>{
+ globalThis.__rmiRetryScale=0.02; // first delay 200 ms
+ let n=0;
+ const app=await mount(octoberBundle,api({getSummary:async()=>{n++;throw transient('http_error_never');}}));
+ await app.close(); delete globalThis.__rmiRetryScale;
+ globalThis.__rmiRetryScale=0.02;
+ let m=0;
+ const live=await mount(octoberBundle,api({getSummary:async()=>{m++;throw transient('network');}}));
+ try{
+   assert.equal(m,1);
+   await live.refresh(); assert.equal(m,2);
+   await settle(300); assert.equal(m,2);
+ }finally{await live.close();delete globalThis.__rmiRetryScale;}
+ let k=0;
+ globalThis.__rmiRetryScale=0.02;
+ const other=await mount(octoberBundle,api({getSummary:async()=>{k++;throw transient('network');}}));
+ await other.close();
+ await new Promise(r=>setTimeout(r,300)); delete globalThis.__rmiRetryScale;
+ assert.equal(k,1); assert.equal(n,1);
+});
+test('whole page: backend unreachable for a while, then available; every section fills in without reload',async()=>withRetryScale(async()=>{
+ let up=false; const counts={summary:0,routes:0,history:0,historyAgg:0,current:0,aggregate:0};
+ const down=()=>{if(!up)throw transient('network');};
+ const ok={data:{predictions:[{...row}]},pagination:{total:1,page:1,page_size:20,total_pages:1}};
+ const agg={coverage:'current_scoring_population'};
+ const app=await mount(octoberBundle,api({
+   getSummary:async()=>{counts.summary++;down();return summary(2);},
+   getCurrentPredictions:async()=>{counts.current++;down();return current(2);},
+   getCurrentAggregate:async()=>{counts.aggregate++;down();return null;},
+   getRoutes:async()=>{counts.routes++;down();return [{route_id:'64'}];},
+   getHistory:async()=>{counts.history++;down();return ok;},
+   getHistoryAggregate:async()=>{counts.historyAgg++;down();return null;},
+ }));
+ try{
+   // Start-up: loading state, no false "service unavailable", no archive.
+   assert.ok(freshLoading());assert.equal(archiveNotice(),null);assert.equal(app.views.Header.apiReachable,null);
+   await settle(20); assert.equal(app.views.Header.apiReachable,null);
+   up=true;
+   await settle(120);
+   assert.equal(freshLoading(),null);assert.equal(archiveNotice(),null);
+   assert.equal(app.views.Header.backendOnline,true);assert.equal(app.views.Header.apiReachable,true);
+   assert.equal(app.views.HeroOverview.predictionCount,2);assert.equal(app.views.LivePredictions.predictions.length,2);
+   assert.equal(app.views.HistorySection.error,false);assert.equal(app.views.HistorySection.records.length,1);
+   assert.equal(counts.routes,2);assert.equal(counts.history,2);
+   const after={...counts}; await settle(200); assert.deepEqual(counts,after);
+ }finally{await app.close();}
+}));
+
+test('start-up longer than the browser timeout: a 503 without Retry-After proves nobody is building, so one prefer read starts the build',async()=>withRetryScale(async()=>{
+ // The first prefer read times out without reaching the app (container still starting);
+ // its client-side cache-only re-read then gets a 503 without Retry-After: alive, idle, no data.
+ const calls=[];
+ const idle=appIdle;
+ const app=await mount(octoberBundle,api({getSummary:async(_p,options)=>{calls.push(options);
+   if(calls.length===1)throw idle();
+   if(options.cacheOnly===true)throw idle();
+   return summary(2);}}));
+ try{
+   await settle(200);
+   assert.equal(app.views.Header.backendOnline,true);assert.equal(freshLoading(),null);assert.equal(archiveNotice(),null);
+   assert.equal(calls.length,2);assert.equal(calls[1].prefer,true);assert.notEqual(calls[1].cacheOnly,true);
+ }finally{await app.close();}
+}));
+test('the idle signal allows only one prefer read per cycle: no repeated builds',async()=>withRetryScale(async()=>{
+ const calls=[];
+ const { AUTO_RETRY_DELAYS_MS } = await import('../src/api/liveRetry.js');
+ const app=await mount(octoberBundle,api({getSummary:async(_p,options)=>{calls.push(options);throw appIdle();},
+   getRoutes:async()=>{throw transient('network');},getHistory:async()=>{throw transient('network');}}));
+ try{
+   await settle(600);
+   assert.equal(calls.length,await expectedCycleCalls());
+   const prefers=calls.slice(1).filter(o=>o.cacheOnly!==true);
+   assert.equal(prefers.length,1);assert.ok(archiveNotice());
+   await act(async()=>{document.dispatchEvent(new window.Event('visibilitychange'));});await settle(50);
+   assert.equal(calls.length,await expectedCycleCalls()+1);assert.equal(calls.at(-1).cacheOnly,true);
+   // The return re-read is not armed again after it failed.
+   await act(async()=>{document.dispatchEvent(new window.Event('visibilitychange'));window.dispatchEvent(new window.Event('online'));});await settle(50);
+   assert.equal(calls.length,await expectedCycleCalls()+1);
+ }finally{await app.close();}
+}));
+test('the request reached the backend but the build outlasts the browser timeout: re-reads stay cache-only until the build is ready',async()=>withRetryScale(async()=>{
+ // Build running: the backend answers cache-only reads with 503 + Retry-After (remaining budget).
+ const calls=[];let ready=false;
+ const app=await mount(octoberBundle,api({getSummary:async(_p,options)=>{calls.push(options);
+   if(calls.length===1)throw transient('timeout');
+   if(!ready)throw Object.assign(transient('unavailable'),{retryAfterMs:90000});
+   return summary(2);}}));
+ try{
+   await settle(60); ready=true; await settle(120);
+   assert.equal(app.views.Header.backendOnline,true);assert.equal(archiveNotice(),null);
+   assert.ok(calls.length>=2);assert.ok(calls.slice(1).every(o=>o.cacheOnly===true && o.prefer!==true));
+ }finally{await app.close();}
+}));
+test('wall-clock budget: an automatic read still running at 240 s is cancelled, the final state is explicit, one return re-read remains',async()=>withRetryScale(async()=>{
+ const calls=[];
+ const hang=signal=>new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(Object.assign(new Error('aborted'),{failure:'aborted'})),{once:true}));
+ const app=await mount(octoberBundle,api({getSummary:async(_p,options)=>{calls.push(options);
+   if(calls.length===1)throw transient('network');
+   if(calls.length===2)return hang(options.signal);   // e.g. a build wait that outlasts the budget
+   return summary(2);},
+   getRoutes:async()=>{throw transient('network');},getHistory:async()=>{throw transient('network');}}));
+ try{
+   await settle(150); assert.equal(calls.length,2); assert.ok(archiveNotice()); // visible limit passed, still recovering
+   assert.ok(document.querySelector('[data-recovering="true"]'));
+   await settle(200); // past the 240 s budget (scaled)
+   assert.equal(calls.length,2);assert.equal(freshLoading(),null);
+   assert.ok(archiveNotice());assert.equal(document.querySelector('[data-recovering="true"]'),null);
+   await act(async()=>{window.dispatchEvent(new window.Event('online'));});await settle(30);
+   assert.equal(calls.length,3);assert.equal(calls[1].cacheOnly,true);assert.equal(calls[2].cacheOnly,true,'no idle proof: cache-only');
+   assert.equal(app.views.Header.backendOnline,true);assert.equal(archiveNotice(),null);
+ }finally{await app.close();}
+}));
+test('the return re-read is bounded too: cancelled after 75 s, never armed again',async()=>withRetryScale(async()=>{
+ const calls=[];
+ const hang=signal=>new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(Object.assign(new Error('aborted'),{failure:'aborted'})),{once:true}));
+ const { RETURN_READ_BUDGET_MS } = await import('../src/api/liveRetry.js');
+ assert.equal(RETURN_READ_BUDGET_MS,75000);
+ const app=await mount(octoberBundle,api({getSummary:async(_p,options)=>{calls.push(options);
+   if(calls.length<=await expectedCycleCalls())throw transient('network');
+   return hang(options.signal);},
+   getRoutes:async()=>{throw transient('network');},getHistory:async()=>{throw transient('network');}}));
+ try{
+   await settle(600); const n=await expectedCycleCalls(); assert.equal(calls.length,n);
+   await act(async()=>{window.dispatchEvent(new window.Event('online'));});
+   await settle(40); assert.equal(calls.length,n+1); assert.equal(freshLoading(),null);
+   await settle(100); // past 75 s (scaled): cancelled
+   assert.ok(archiveNotice());assert.equal(document.querySelector('[data-recovering="true"]'),null);
+   await act(async()=>{window.dispatchEvent(new window.Event('online'));document.dispatchEvent(new window.Event('visibilitychange'));});await settle(50);
+   assert.equal(calls.length,n+1);
+ }finally{await app.close();}
+}));
+
+test('data older than 24 h are a historical snapshot whatever their origin; recent data are not',async()=>withRetryScale(async()=>{
+ const names=['HeroOverview','ProbabilityVisualizations','LivePredictions'];
+ const pending=deferred();
+ const app=await mount(octoberBundle,api({getSummary:()=>pending.promise}));
+ try {
+  await settle(60); // past the visible limit: bundled archive shown
+  for (const name of names) assert.equal(app.views[name]?.historical,true,name);
+  assert.ok(archiveNotice());
+  // Live API answer, but its feed is also older than 24 h (pipeline stopped): still historical.
+  await act(async()=>pending.resolve(summary(2)));await settle(20);
+  assert.equal(app.views.HeroOverview.dataSource,'API');
+  for (const name of names) assert.equal(app.views[name].historical,true,name);
+  const notice=document.querySelector('[data-historical="true"]');
+  assert.ok(notice);assert.match(notice.textContent,/Snapshot storico: i dati più recenti disponibili si riferiscono al feed sorgente delle .* e non descrivono la situazione attuale\./);
+  await act(async()=>{app.views.Header.setLanguage('en');});
+  assert.match(document.querySelector('[data-historical="true"]').textContent,/Historical snapshot: the most recent data available refer to the source feed as of/);
+ } finally {await app.close();}
+ const recent=await mount(recentBundle(),api({getSummary:()=>new Promise(()=>{})}));
+ try {
+  for (const name of names) assert.equal(recent.views[name].historical,false,name);
+  assert.equal(document.querySelector('[data-historical="true"]'),null);
+ } finally {await recent.close();}
+}));

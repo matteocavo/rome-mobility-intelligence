@@ -2,7 +2,7 @@ import React from 'react';
 import { Clock, Info, AlertTriangle, Layers, Gauge, Activity } from 'lucide-react';
 import { Translations, Language } from '../i18n/translations';
 import { DataFreshness, freshnessColors, ageToneColors } from './DataFreshness';
-import { ageTone, type DataSource, type Freshness } from '../api/freshness.js';
+import { ageTone, formatSourceAge, type DataSource, type Freshness } from '../api/freshness.js';
 
 interface HeroOverviewProps {
   freshness?: Freshness;
@@ -19,6 +19,8 @@ interface HeroOverviewProps {
   wakingMessage: string;
   t: Translations;
   language: Language;
+  /** Data older than 24 h (any origin) are on screen: no wording may call them current. */
+  historical?: boolean;
 }
 
 export const HeroOverview: React.FC<HeroOverviewProps> = ({
@@ -36,6 +38,7 @@ export const HeroOverview: React.FC<HeroOverviewProps> = ({
   wakingMessage,
   t,
   language,
+  historical = false,
 }) => {
   const formatDelay = (seconds: number) => {
     if (!Number.isFinite(seconds)) return '—';
@@ -76,7 +79,9 @@ export const HeroOverview: React.FC<HeroOverviewProps> = ({
             {t.hero.title}
           </h1>
           <p className="mt-1 text-xs sm:text-sm text-[#4B5563] max-w-2xl leading-relaxed">
-            {t.hero.subtitle}
+            {historical
+              ? (language === 'it' ? 'Snapshot storico dei dati di mobilità analizzati dal sistema: non descrive la situazione attuale.' : 'Historical snapshot of the mobility data analyzed by the system: it does not describe the current situation.')
+              : t.hero.subtitle}
           </p>
         </div>
 
@@ -106,7 +111,7 @@ export const HeroOverview: React.FC<HeroOverviewProps> = ({
             </span>
           </div>
           <div className="pt-2 text-xs text-[#6B7280] border-t border-[#F9FAFB]">
-            {language === 'it' ? 'Popolazione dello snapshot' : 'Snapshot population'}
+            {historical ? (language === 'it' ? 'Popolazione dello snapshot storico' : 'Historical snapshot population') : (language === 'it' ? 'Popolazione dello snapshot' : 'Snapshot population')}
           </div>
         </div>
 
@@ -197,7 +202,7 @@ export const HeroOverview: React.FC<HeroOverviewProps> = ({
           <div className="my-1">
             <span data-age-tone={counterTone}
               className={`text-2xl sm:text-3xl font-extrabold font-mono whitespace-nowrap ${ageToneColors[counterTone]}`}>
-              {Number.isFinite(freshness.ageSeconds) ? `${Math.floor(freshness.ageSeconds / 60)}m ${Math.floor(freshness.ageSeconds % 60)}s` : '—'}
+              {formatSourceAge(freshness.ageSeconds, language)}
             </span>
             <span className="text-xs text-[#6B7280] font-normal ml-1.5">
               {language === 'it' ? 'fa' : 'ago'}

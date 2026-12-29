@@ -8,7 +8,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
 import { JSDOM } from 'jsdom';
-import { ageTone, classifyFreshness, AGE_OPERATIONAL_MAX_SECONDS, AGE_RETAINED_MAX_SECONDS }
+import { ageTone, classifyFreshness, formatSourceAge, AGE_OPERATIONAL_MAX_SECONDS, AGE_RETAINED_MAX_SECONDS }
   from '../src/api/freshness.js';
 
 // Issue #106: the colour of the "Aggiornamento dati" counter follows the real
@@ -77,7 +77,7 @@ async function renderHero(props) {
     const badge = [...document.querySelectorAll('span')].find(node =>
       ['LIVE', 'DELAYED', 'STALE', 'UNAVAILABLE'].includes(node.textContent) && node.className.includes('text-[10px]'));
     return { counters: counters.map(node => ({ tone: node.dataset.ageTone, className: node.className, text: node.textContent })),
-      badge: badge && { text: badge.textContent, className: badge.className } };
+      badge: badge && { text: badge.textContent, className: badge.className }, text: document.body.textContent };
   } finally {
     await act(async () => reactRoot.unmount());
     dom.window.close(); delete globalThis.window; delete globalThis.document; delete globalThis.IS_REACT_ACT_ENVIRONMENT;
@@ -114,4 +114,28 @@ test('unavailable age shows a neutral dash and the UNAVAILABLE badge', async () 
   assert.deepEqual(view.counters.map(c => [c.tone, c.text]), [['unavailable', '—']]);
   assert.ok(view.counters[0].className.includes(`text-[${COLORS.unavailable}]`));
   assert.equal(view.badge.text, 'UNAVAILABLE');
+});
+
+test('source age by duration: minutes, hours, then days (IT/EN)', () => {
+  assert.equal(formatSourceAge(0,'it'),'0m 0s');
+  assert.equal(formatSourceAge(3599,'it'),'59m 59s');
+  assert.equal(formatSourceAge(3600,'it'),'1h 0m');
+  assert.equal(formatSourceAge(5280.9,'it'),'1h 28m');
+  assert.equal(formatSourceAge(86399,'en'),'23h 59m');
+  assert.equal(formatSourceAge(86400,'it'),'1 g 0 h');
+  assert.equal(formatSourceAge(86537*60+48,'it'),'60 g 2 h');
+  assert.equal(formatSourceAge(86537*60+48,'en'),'60 d 2 h');
+  for (const value of [NaN, Infinity, undefined]) assert.equal(formatSourceAge(value,'it'),'—');
+});
+
+test('archive data: the hero never calls them current and the counter uses days', async () => {
+  const watermark = '2026-10-30T07:47:16Z';
+  const freshness = classifyFreshness({ watermark, source: 'LKG', now: Date.parse(watermark) + (86537*60+48) * 1000 });
+  const archived = await renderHero({ freshness, dataSource: 'LKG', sourceWatermark: watermark, historical: true });
+  assert.equal(archived.counters[0].text, '60 g 2 h');
+  assert.match(archived.text, /Snapshot storico dei dati di mobilità analizzati dal sistema: non descrive la situazione attuale\./);
+  assert.match(archived.text, /Popolazione dello snapshot storico/);
+  assert.doesNotMatch(archived.text, /Stato corrente|Popolazione dello snapshot(?! storico)/);
+  const live = await renderHero({ freshness: classifyFreshness({ watermark, source: 'API', now: Date.parse(watermark) + 600e3 }), dataSource: 'API', sourceWatermark: watermark });
+  assert.match(live.text, /Stato corrente dei dati di mobilità/);assert.equal(live.counters[0].text, '10m 0s');
 });

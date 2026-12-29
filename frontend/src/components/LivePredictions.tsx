@@ -22,6 +22,8 @@ interface LivePredictionsProps {
   selectedLine: string | null;
   t: Translations;
   language: Language;
+  /** Data older than 24 h (any origin) on screen: no wording may call them current. */
+  historical?: boolean;
 }
 
 export const LivePredictions: React.FC<LivePredictionsProps> = ({
@@ -33,6 +35,7 @@ export const LivePredictions: React.FC<LivePredictionsProps> = ({
   selectedLine,
   t,
   language,
+  historical = false,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [modeFilter, setModeFilter] = useState<'all' | 'bus' | 'tram'>('all');
@@ -150,7 +153,7 @@ export const LivePredictions: React.FC<LivePredictionsProps> = ({
             <div>
               <div className="flex items-center space-x-2">
                 <h2 className="text-lg font-bold text-[#111827] tracking-tight">
-                  {t.currentSituation.title}
+                  {historical ? (language === 'it' ? 'Situazione all’ora del feed (snapshot storico)' : 'Situation at feed time (historical snapshot)') : t.currentSituation.title}
                 </h2>
                 <span className="px-2 py-0.5 text-xs font-semibold rounded bg-[#F3F4F6] text-[#4B5563] tabular-nums">
                   {pageInfo ? rangeLabel(pageInfo,language) : t.currentSituation.showingCount(filteredPredictions.length, predictions.length)}
@@ -259,7 +262,7 @@ export const LivePredictions: React.FC<LivePredictionsProps> = ({
                     : 'border-[#E5E7EB] text-[#4B5563] bg-white'
                 }`}
               >
-                <span>{t.currentSituation.sort.currentDelay}</span>
+                <span>{historical ? (language === 'it' ? 'Ritardo all’ora del feed' : 'Delay at feed time') : t.currentSituation.sort.currentDelay}</span>
                 <ArrowUpDown className="w-3 h-3" />
               </button>
               <button

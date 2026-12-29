@@ -15,7 +15,30 @@ export type PublicFailure = 'timeout' | 'network' | 'aborted' | 'rate_limited' |
 export class PublicApiError extends Error {
   constructor(readonly kind: 'unavailable' | 'response' | 'query', readonly transient = false,
     readonly failure: PublicFailure = kind === 'query' ? 'query' : kind === 'response' ? 'invalid_response' : 'unavailable',
-    readonly retryAfterMs: number | null = null) { super(kind); }
+    readonly retryAfterMs: number | null = null,
+    // A 503 whose body is the application's own scoring-unavailable detail (not a proxy page).
+    readonly appUnavailable = false) { super(kind); }
+}
+// Exact `detail` of the application's 503 on the scoring routes (app/api/routes/public.py).
+// A proxy error page carries neither this body nor the CORS headers the browser needs to read it.
+const APP_UNAVAILABLE_DETAILS = new Set(['Current scoring summary temporarily unavailable', 'Public data temporarily unavailable']);
+async function isAppUnavailable(response: Response): Promise<boolean> {
+  try {
+    if (!response.headers.get('content-type')?.includes('application/json')) return false;
+    const reader = response.body?.getReader(); if (!reader) return false;
+    const chunks: Uint8Array[] = []; let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 1024) { await reader.cancel(); return false; }
+      chunks.push(value);
+    }
+    const raw = new Uint8Array(size); let offset = 0;
+    for (const chunk of chunks) { raw.set(chunk, offset); offset += chunk.byteLength; }
+    const body = JSON.parse(new TextDecoder().decode(raw));
+    return body !== null && typeof body === 'object' && Object.keys(body).length === 1 && APP_UNAVAILABLE_DETAILS.has(body.detail);
+  } catch { return false; }
 }
 // cacheOnly: the read follows an automatic cache-only recovery. It is sent with
 // `cache=only` from the start and never retried, so the reads that depend on a
@@ -56,25 +79,31 @@ export function publicGet(path: string, query = new URLSearchParams(),
   return request;
 }
 
-// At most one retry per read, except the bounded build wait below. Nominal worst case
-// for one read: 135 s first attempt + 60 s wait + 15 s cache-only re-read = 210 s (502
-// path: 135 + 10 + 45 = 190 s; build wait: 150 s of 10 s cache-only polls).
+// At most one retry per read, except the bounded build wait below. No wait between two
+// attempts exceeds 30 s (issue #106: the page must notice a recovered backend within
+// 30-40 s). Nominal worst case for one read: 50 s first attempt + 10 s wait + 15 s
+// cache-only re-read = 75 s (502 path: 50 + 10 + 15 = 75 s; build wait: 150 s of 10 s
+// cache-only polls). Further re-reads are decided by the page (api/liveRetry.js).
 // - Scoring routes (summary/current), 503/504: wait for the backend's Retry-After
-//   (whole seconds). Above the 60 s budget the backend is building: cache-only
-//   re-reads every 10 s until that Retry-After (max 150 s) has elapsed.
-//   Missing or invalid header: 31 s, which outlasts the backend's 30 s cooldown.
-// - Scoring routes, browser timeout: the backend may still be building. Wait 30 s.
+//   (whole seconds), at most 30 s: the re-read is cache-only, so the backend's 30 s
+//   failure cooldown does not apply to it. Above the 60 s budget the backend is
+//   building: cache-only re-reads every 10 s until that Retry-After (max 150 s) has
+//   elapsed. Missing or invalid header: 30 s.
+// - Scoring routes, browser timeout (50 s): the backend may still be building; a
+//   dropped connection does not stop a synchronous build. Wait 10 s, then cache-only.
 // - Both re-reads are cache-only (`cache=only`): the backend answers from memory or
 //   its retained snapshot and never starts a refresh, so an automatic retry cannot
 //   cause a warehouse query. A backend without this path rejects it (422): final.
-// - Scoring routes, gateway 502: one plain re-read after 10 s (pre-existing
-//   behaviour, kept). A 502 does not prove the request never reached the app, so
-//   this re-read is the one exception to the cache-only guarantee.
+// - Scoring routes, gateway 502: one cache-only re-read after 10 s. Until #106 this was
+//   a plain re-read, the one exception to the cache-only guarantee; a first read that
+//   never reached the app is now re-read by the page under its own limits.
 // - History routes: unchanged, one plain re-read after 1.5 s on 502/503/504.
 // - 429, plain network errors and caller cancellation are never retried.
 export const GATEWAY_RETRY_DELAY_MS = 10000;
-export const BACKEND_COOLDOWN_RETRY_DELAY_MS = 31000;
-export const TIMEOUT_RETRY_DELAY_MS = 30000;
+export const BACKEND_COOLDOWN_RETRY_DELAY_MS = 30000;
+export const TIMEOUT_RETRY_DELAY_MS = 10000;
+export const MAX_RETRY_INTERVAL_MS = 30000;
+export const SCORING_TIMEOUT_MS = 50000;
 export const HISTORY_RETRY_DELAY_MS = 1500;
 export const MAX_RETRY_WAIT_MS = 60000;
 // A Retry-After above MAX_RETRY_WAIT_MS means the backend is building the population.
@@ -99,9 +128,10 @@ export function retryPlan(path: string, error: PublicApiError): RetryPlan | null
   if (!SCORING_RETRY_PATHS.has(path)) return null;
   if (error.failure === 'timeout') return {delay: TIMEOUT_RETRY_DELAY_MS, cacheOnly: true};
   if (!error.transient) return null;
-  if (error.failure === 'gateway') return {delay: GATEWAY_RETRY_DELAY_MS, cacheOnly: false};
+  // 502: cache-only too since #106; a lost first read is handled by the page (api/liveRetry.js).
+  if (error.failure === 'gateway') return {delay: GATEWAY_RETRY_DELAY_MS, cacheOnly: true};
   if (error.retryAfterMs === null) return {delay: BACKEND_COOLDOWN_RETRY_DELAY_MS, cacheOnly: true};
-  if (error.retryAfterMs <= MAX_RETRY_WAIT_MS) return {delay: error.retryAfterMs, cacheOnly: true};
+  if (error.retryAfterMs <= MAX_RETRY_WAIT_MS) return {delay: Math.min(error.retryAfterMs, MAX_RETRY_INTERVAL_MS), cacheOnly: true};
   return {delay: BUILD_POLL_DELAY_MS, cacheOnly: true, pollUntilMs: Math.min(error.retryAfterMs, BUILD_WAIT_CAP_MS)};
 }
 function wait(ms: number, signal?: AbortSignal): Promise<void> {
@@ -160,7 +190,7 @@ async function publicRead(path: string, query = new URLSearchParams(), noRetry =
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   const timeout = setTimeout(() => { timedOut = true; controller.abort(); },
-    timeoutMs ?? (noRetry ? 45000 : path.includes('/current') || path === '/public/summary' ? 135000 : 15000));
+    timeoutMs ?? (noRetry ? 45000 : path.includes('/current') || path === '/public/summary' ? SCORING_TIMEOUT_MS : 15000));
   try {
     const response = await fetch(`${BASE_URL}${path}${query.size ? '?' + query : ''}`, {
       method: 'GET', credentials: 'omit', redirect: 'error', signal: controller.signal,
@@ -170,7 +200,8 @@ async function publicRead(path: string, query = new URLSearchParams(), noRetry =
       if (response.status === 429) throw new PublicApiError('unavailable', false, 'rate_limited');
       if (![502, 503, 504].includes(response.status)) throw new PublicApiError('response', false, 'http_error');
       const failure = response.status === 502 ? 'gateway' : response.status === 504 ? 'dependency_timeout' : 'unavailable';
-      throw new PublicApiError('unavailable', true, failure, parseRetryAfter(response.headers.get('retry-after')));
+      const appUnavailable = response.status === 503 && await isAppUnavailable(response);
+      throw new PublicApiError('unavailable', true, failure, parseRetryAfter(response.headers.get('retry-after')), appUnavailable);
     } else {
       if (!response.headers.get('content-type')?.includes('application/json')) throw new PublicApiError('response');
       const reader = response.body?.getReader();
