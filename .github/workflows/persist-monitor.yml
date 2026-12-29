@@ -1,0 +1,47 @@
+name: Monitoraggio esterno Persist
+on:
+  schedule:
+    # Hourly, off the top of the hour (GitHub documents higher load there). Best effort only:
+    # GitHub may delay or drop scheduled runs, see docs/PERSIST_MONITORING.md.
+    - cron: '27 * * * *'
+  # Reports a recovery as soon as a Persist run ends, without waiting for the cron.
+  workflow_run:
+    workflows: ['Persist current predictions (zero-cost fallback)']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Solo lettura: mostra la decisione senza creare o modificare issue'
+        required: false
+        default: true
+        type: boolean
+permissions: {}
+concurrency:
+  group: persist-monitor
+  cancel-in-progress: false
+jobs:
+  monitor:
+    # Closed by default: without the variable only a manual dry run can execute.
+    if: >-
+      github.repository == 'matteocavo/rome-mobility-intelligence' &&
+      github.ref == 'refs/heads/main' &&
+      (vars.RMI_PERSIST_MONITOR_ENABLED == 'true' ||
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # checkout
+      actions: read # list the Persist runs
+      issues: write # one issue per incident
+    steps:
+      # Checkout is needed for the reviewed, tested stdlib client; no dependencies.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Check the age of the last successful Persist
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MONITOR_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: python3 -m scripts.monitor_persist
