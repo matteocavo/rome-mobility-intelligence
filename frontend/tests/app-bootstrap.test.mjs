@@ -42,6 +42,8 @@ async function bootstrap(snapshot) {
       if (specifier === './api/snapshotStore.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/snapshotStore.js')).href);
       if (specifier === './api/snapshotSchema.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/snapshotSchema.js')).href);
       if (specifier === './api/freshness.js') return statement.replace(specifier, pathToFileURL(join(root, 'src/api/freshness.js')).href);
+      // Real retry policy; tests may shorten its delays with globalThis.__rmiRetryScale.
+      if (specifier === './api/liveRetry.js') return `import * as __lr from '${pathToFileURL(join(root, 'src/api/liveRetry.js')).href}'; const __s = globalThis.__rmiRetryScale ?? 1; const { backendIdle, mayHaveReachedBackend, isTransient, rereadMode } = __lr; const VISIBLE_WAIT_MS = __lr.VISIBLE_WAIT_MS * __s; const AUTO_RETRY_BUDGET_MS = __lr.AUTO_RETRY_BUDGET_MS * __s; const RETURN_READ_BUDGET_MS = __lr.RETURN_READ_BUDGET_MS * __s; const autoRetryPlan = (f, a, st = {}) => { const p = __lr.autoRetryPlan(f, a, {...st, elapsedMs: (st.elapsedMs ?? 0) / __s}); return p === null ? null : {...p, delay: p.delay * __s}; };`;
       if (specifier === './api/modelInfo') return 'const DOCUMENTED_MODEL_INFO = {};';
       if (specifier === './data/snapshot.json') return `const bundledSnapshotRaw = ${JSON.stringify(snapshot)};`;
       if (specifier === './i18n/translations') return 'const translations = {it:{},en:{}};';

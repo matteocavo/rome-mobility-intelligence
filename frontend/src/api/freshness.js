@@ -39,3 +39,16 @@ export function nextFreshnessCheck(watermark, now = Date.now()) {
     .filter(delay => delay > 0);
   return Math.min(30000, ...boundaries);
 }
+
+/**
+ * Source age for the "data update" counter, by duration (issue #106: "86537m 48s" is not
+ * readable): minutes and seconds under 1 h, hours and minutes under 24 h, then days and hours.
+ */
+export function formatSourceAge(ageSeconds, language = 'it') {
+  if (!Number.isFinite(ageSeconds)) return '—';
+  const seconds = Math.max(0, Math.floor(ageSeconds));
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+  const days = Math.floor(seconds / 86400), hours = Math.floor((seconds % 86400) / 3600);
+  return language === 'it' ? `${days} g ${hours} h` : `${days} d ${hours} h`;
+}

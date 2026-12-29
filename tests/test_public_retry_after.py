@@ -411,3 +411,19 @@ def test_organic_sequence_on_a_warm_cache_starts_no_extra_build():
     finally:
         client.__exit__(None, None, None)
     repository.population.assert_called_once()
+
+
+def test_idle_cache_only_miss_is_a_recognisable_application_503():
+    """Issue #106: the browser treats a 503 as "backend idle" only with this exact detail,
+    CORS headers and no Retry-After. A proxy error page has neither CORS nor this body."""
+    service, _, repository = population()  # fresh process: no cache, no retained, idle
+    client = _client(service)
+    try:
+        response = client.get("/public/summary?cache=only", headers={"Origin": ORIGIN})
+    finally:
+        client.__exit__(None, None, None)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Current scoring summary temporarily unavailable"}
+    assert "retry-after" not in response.headers
+    assert response.headers["access-control-allow-origin"] == ORIGIN
+    repository.population.assert_not_called()

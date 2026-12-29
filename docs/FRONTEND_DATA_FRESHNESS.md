@@ -81,12 +81,12 @@ DELAYED, the 4h30 UI boundary or the two-hour persistence admission policy.
 Each scoring read (`/public/summary`, `/public/predictions/current`) gets at most one
 retry, except the bounded build wait below:
 
-- 503/504: the backend's `Retry-After` (whole seconds) is honoured up to the 60 s
-  budget. A larger value means the backend is building the population: the page
+- 503/504: the backend's `Retry-After` (whole seconds) up to the 60 s budget means a
+  cache-only re-read after that delay, capped at 30 s. A larger value means the backend is building the population: the page
   re-reads `cache=only` every 10 s until that `Retry-After` (at most 150 s, the refresh
   budget) has elapsed, then ends the read. These polls never start a refresh. A missing
-  or invalid header waits 31 s, which outlasts the backend's 30 s failure cooldown.
-- Browser timeout (135 s): wait 30 s, then re-read once.
+  or invalid header waits 30 s (the cache-only re-read is not subject to the cooldown).
+- Browser timeout (50 s): wait 10 s, then re-read once, cache-only.
 - Both re-reads add `cache=only`: the backend answers from memory or its retained
   snapshot and never starts a refresh, so an automatic retry cannot cause a warehouse
   query (a plain re-read could, once the first build has ended and the cooldown or the
@@ -97,17 +97,17 @@ retry, except the bounded build wait below:
   and are not retried, so they cannot start the build the recovery avoided. The page
   still checks that summary and rows share source watermark and generation time.
   Organic loads, where the summary was read normally, are unchanged.
-- Gateway 502: one plain re-read after 10 s (pre-existing behaviour, kept). A 502 does
-  not prove that the request never reached the application, so this re-read is the
-  one exception to the cache-only guarantee. History keeps its single 1.5 s re-read and
+- Gateway 502: one `cache=only` re-read after 10 s (until #106 a plain re-read, the one
+  exception to the cache-only guarantee; a first read that never reached the app is now
+  re-read by the page under its own limits). History keeps its single 1.5 s re-read and
   ignores `Retry-After`.
-- 429, network errors and cancellation are not retried. Unmounting the page cancels
+- 429, network errors and cancellation are not retried by the client (see the bounded
+  page-level re-reads under "First visit with a cold backend"). Unmounting the page cancels
   the request and any pending wait. A language change or section navigation does not.
 
-Nominal maximum per read: 135 s + 60 s + 15 s = 210 s (gateway path 135 + 10 + 45 s;
+Nominal maximum per read: 50 s + 10 s + 15 s = 75 s (gateway path 50 + 10 + 15 s;
 build wait 150 s of 10 s polls).
-The live load reads summary, then current, so 420 s at most; in practice current is a
-cache hit after a successful summary. No timeout was raised.
+Automatic reads of the page are additionally cut by the wall-clock limits below.
 
 The backend sends `Retry-After` only on the current-population routes, derived from
 its existing 30 s cooldown and 150 s refresh budget (values unchanged), and exposes it
@@ -126,11 +126,58 @@ in `data-last-failure`, without bodies, headers or network details.
   background read, which runs the organic build and replaces the data without a
   reload; meanwhile the page shows "Snapshot conservato dal backend" and the source
   age. If the follow-up fails, the retained data stay visible and declared as such.
+- **Historical snapshot, whatever the origin:** whenever the source feed shown is older
+  than 24 h (bundled, browser, backend-retained or live API data alike), the hero,
+  charts and current-situation table replace "corrente"/"attuale" wording with
+  "snapshot storico", and API/backend data carry a non-dismissible notice with the feed
+  time. The "data update" counter shows minutes and seconds under 1 h, hours and minutes
+  under 24 h, then days and hours.
 - **Archive, never "current":** data older than 24 h that did not come from the backend
   (bundled, browser or page copy) are shown under an explicit "Dati recenti non
   disponibili" notice (`role="alert"`, `data-archive="true"`), not as current data.
 - An older backend rejects `cache=prefer` with 422; the page repeats the read once
   without it, so the release order of frontend and backend does not matter.
+- **Visible wait, 40 s (29/12/2026, issue #106):** while the first live read is pending
+  and only archive data (older than 24 h) are available, the page shows a compact
+  `role="status"` message with a small spinning icon (`motion-safe:animate-spin`, so it
+  stops under `prefers-reduced-motion`): "Aggiornamento dei dati in corso. L'avvio del
+  servizio può richiedere alcuni minuti; la pagina si aggiorna da sola." No progress
+  bar, no seconds counter. Only the current-data blocks wait; navigation, history,
+  analytics and technology stay usable. At most 40 s after page start the page shows the
+  archive data under the non-dismissible archive notice, which says that recovery is
+  still running ("la pagina riprova in automatico e si aggiorna da sola"); live data
+  replace them as soon as they arrive.
+- **Background recovery (`src/api/liveRetry.js`):** after a transient failure
+  (`network`, `timeout`, `gateway`, `unavailable`, `dependency_timeout`) the page runs
+  the live read again after 10, 15, 20, then every 30 s. No wait exceeds 30 s. The cycle
+  has a wall-clock budget of 240 s from its first read, request time included: no
+  re-read starts after it, and an automatic read still running then is cancelled. The
+  notice then drops "retrying" and points to the Refresh button. No polling, no
+  keep-alive. A manual refresh ends the cycle; unmounting cancels it.
+- **Warehouse limit:** re-reads are `cache=only` (never a build), except at most one per
+  visit: a `cache=prefer` re-read, 2 s later, after the application's own 503 without
+  `Retry-After`. That answer is recognised by its exact JSON `detail` ("Current scoring
+  summary temporarily unavailable" / "Public data temporarily unavailable"), and it is
+  readable only because the application adds CORS headers; a proxy error page has
+  neither and reaches the page as a network error. It proves the backend is alive, has no
+  data, is not building and is not cooling down, so nobody builds unless asked: this
+  covers a first read lost while the container starts. Network errors never earn a
+  prefer re-read: the next cache-only re-read either succeeds or produces that answer.
+  Per visit, therefore, at most two builds: the organic one (unchanged) and this one,
+  only if the organic build never started or failed. The contract is pinned by
+  `tests/test_public_retry_after.py` (backend) and `frontend/tests/public-recovery.test.mjs`.
+- **Return re-read:** after the cycle ends, the tab becoming visible again or the
+  browser's `online` event triggers exactly one more live read, with the same prefer
+  allowance (never spent twice), cancelled after 75 s. It is not armed again until a
+  read succeeds.
+- **Client waits:** the first scoring read times out after 50 s (a dropped connection does
+  not stop a synchronous backend build; the cache-only re-read after 10 s then gets the
+  completed cache). A `Retry-After` up to 60 s is waited at most 30 s before the
+  cache-only re-read, which the backend's failure cooldown does not affect.
+- **Catalog and history after start-up:** their reads time out (15 s) while the
+  container starts. When the live read then succeeds, each of them that failed is read
+  once more (GTFS catalog and Neon history: no warehouse query). While the live read is
+  still waiting, those timeouts do not set the header to "service unavailable".
 
 ## Persisted retained snapshot (M3-3 part B)
 

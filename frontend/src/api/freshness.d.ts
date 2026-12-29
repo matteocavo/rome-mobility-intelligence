@@ -15,3 +15,4 @@ export type AgeTone = 'operational' | 'aging' | 'expired' | 'unavailable';
 export const AGE_OPERATIONAL_MAX_SECONDS: number;
 export const AGE_RETAINED_MAX_SECONDS: number;
 export function ageTone(ageSeconds: number): AgeTone;
+export function formatSourceAge(ageSeconds: number, language?: 'it' | 'en'): string;

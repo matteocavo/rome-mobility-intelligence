@@ -30,7 +30,7 @@ const client = await import(pathToFileURL(join(temporary,'api/client.js')));
 const {publicGet, PublicApiError, parseRetryAfter, retryPlan, isCacheOnlyResult} = client;
 after(() => rmSync(temporary, {recursive:true, force:true}));
 
-const REQUEST_TIMEOUTS = [15000, 45000, 135000]; // 15 s is also the cache-only re-read timeout
+const REQUEST_TIMEOUTS = [15000, 45000, 50000]; // 15 s is also the cache-only re-read timeout
 // Fake clock: retry waits fire on the microtask queue; request timeouts fire
 // only when `fireTimeouts` says so. Every scheduled delay is recorded.
 function harness({fireTimeouts = () => false, fireWaits = () => true} = {}) {
@@ -66,14 +66,14 @@ test('retry plan: valid header within budget, fallback, over budget, gateway, ti
   const err = (failure, retryAfterMs = null, transient = true) => new PublicApiError('unavailable', transient, failure, retryAfterMs);
   for (const path of ['/public/summary', '/public/predictions/current']) {
     assert.deepEqual(retryPlan(path, err('unavailable', 7000)), {delay:7000, cacheOnly:true});
-    assert.deepEqual(retryPlan(path, err('unavailable', 60000)), {delay:60000, cacheOnly:true}, 'budget is inclusive');
+    assert.deepEqual(retryPlan(path, err('unavailable', 60000)), {delay:30000, cacheOnly:true}, 'budget is inclusive, wait capped at 30 s');
     assert.deepEqual(retryPlan(path, err('unavailable', 61000)), {delay:10000, cacheOnly:true, pollUntilMs:61000}, 'over budget: build in progress, bounded cache-only polling');
     assert.deepEqual(retryPlan(path, err('dependency_timeout', 150000)), {delay:10000, cacheOnly:true, pollUntilMs:150000});
     assert.deepEqual(retryPlan(path, err('unavailable', 900000)), {delay:10000, cacheOnly:true, pollUntilMs:150000}, 'capped at the 150 s refresh budget');
-    assert.deepEqual(retryPlan(path, err('unavailable')), {delay:31000, cacheOnly:true}, 'missing/invalid header');
-    assert.deepEqual(retryPlan(path, err('dependency_timeout')), {delay:31000, cacheOnly:true});
-    assert.deepEqual(retryPlan(path, err('gateway')), {delay:10000, cacheOnly:false});
-    assert.deepEqual(retryPlan(path, err('timeout', null, false)), {delay:30000, cacheOnly:true});
+    assert.deepEqual(retryPlan(path, err('unavailable')), {delay:30000, cacheOnly:true}, 'missing/invalid header');
+    assert.deepEqual(retryPlan(path, err('dependency_timeout')), {delay:30000, cacheOnly:true});
+    assert.deepEqual(retryPlan(path, err('gateway')), {delay:10000, cacheOnly:true});
+    assert.deepEqual(retryPlan(path, err('timeout', null, false)), {delay:10000, cacheOnly:true});
     for (const failure of ['network', 'aborted', 'rate_limited']) assert.equal(retryPlan(path, err(failure, 5000, false)), null);
   }
   for (const path of ['/public/predictions/history', '/public/predictions/history/aggregate']) {
@@ -93,7 +93,7 @@ test('503 with Retry-After waits exactly that long, re-reads once cache-only, an
   const calls = recorder(h, n => Promise.resolve(n === 1 ? status(503, {'Retry-After':'7'}) : Response.json({ok:true})));
   try {
     assert.deepEqual(await publicGet('/public/summary'), {ok:true});
-    assert.equal(calls(), 2); assert.ok(h.delays.includes(7000)); assert.ok(!h.delays.includes(31000));
+    assert.equal(calls(), 2); assert.ok(h.delays.includes(7000)); assert.ok(!h.delays.includes(30000));
     assert.doesNotMatch(h.urls[0], /cache=/); assert.match(h.urls[1], /\/public\/summary\?cache=only$/);
     assert.ok(h.delays.includes(15000), 'cache-only re-read has the short timeout');
     assert.deepEqual(h.pending(), [], 'no residual timers');
@@ -115,7 +115,7 @@ test('missing or invalid Retry-After falls back to 31 s, cache-only', async () =
     const calls = recorder(h, n => Promise.resolve(n === 1 ? status(504, headers) : Response.json({ok:true})));
     try {
       assert.deepEqual(await publicGet('/public/predictions/current'), {ok:true});
-      assert.equal(calls(), 2); assert.ok(h.delays.includes(31000), JSON.stringify(headers));
+      assert.equal(calls(), 2); assert.ok(h.delays.includes(30000), JSON.stringify(headers));
       assert.match(h.urls[1], /cache=only/);
     } finally { h.restore(); }
   }
@@ -204,12 +204,12 @@ test('an older backend that rejects cache=only (422) ends the read: no further r
   } finally { h.restore(); }
 });
 
-test('gateway 502 keeps the plain re-read; history keeps 1.5 s and ignores Retry-After', async () => {
+test('gateway 502 gets one cache-only re-read; history keeps 1.5 s and ignores Retry-After', async () => {
   let h = harness();
   recorder(h, n => Promise.resolve(n === 1 ? status(502) : Response.json({ok:true})));
   try {
     await publicGet('/public/summary');
-    assert.ok(h.delays.includes(10000)); assert.doesNotMatch(h.urls[1], /cache=/); assert.ok(h.delays.includes(45000));
+    assert.ok(h.delays.includes(10000)); assert.match(h.urls[1], /cache=only/); assert.ok(h.delays.includes(15000));
   } finally { h.restore(); }
   h = harness();
   recorder(h, n => Promise.resolve(n === 1 ? status(503, {'Retry-After':'40'}) : Response.json({ok:true})));
@@ -220,17 +220,17 @@ test('gateway 502 keeps the plain re-read; history keeps 1.5 s and ignores Retry
 });
 
 test('browser timeout before the backend finishes: one cache-only re-read gets the completed cache', async () => {
-  const h = harness({fireTimeouts: ms => ms === 135000});
+  const h = harness({fireTimeouts: ms => ms === 50000});
   const calls = recorder(h, (n, url, options) => n === 1 ? hanging(url, options) : Promise.resolve(Response.json({ok:'cached'})));
   try {
     assert.deepEqual(await publicGet('/public/summary'), {ok:'cached'});
-    assert.equal(calls(), 2); assert.ok(h.delays.includes(30000)); assert.match(h.urls[1], /cache=only/);
+    assert.equal(calls(), 2); assert.ok(h.delays.includes(10000)); assert.match(h.urls[1], /cache=only/);
     assert.ok(h.delays.includes(15000)); assert.ok(!h.delays.includes(45000));
   } finally { h.restore(); }
 });
 
 test('browser timeout while the backend is still refreshing: the cache-only 503 ends the read', async () => {
-  const h = harness({fireTimeouts: ms => ms === 135000});
+  const h = harness({fireTimeouts: ms => ms === 50000});
   const calls = recorder(h, (n, url, options) => n === 1 ? hanging(url, options) : Promise.resolve(status(503, {'Retry-After':'40'})));
   try {
     await assert.rejects(publicGet('/public/predictions/current'), e => e.failure === 'unavailable' && e.retryAfterMs === 40000);
@@ -343,7 +343,7 @@ test('a recovered response is marked cache-only; an organic one is not', async (
   try { assert.equal(isCacheOnlyResult(await publicGet('/public/summary')), false); } finally { h.restore(); }
   h = harness();
   recorder(h, n => Promise.resolve(n === 1 ? status(502) : Response.json({ok:'gateway'})));
-  try { assert.equal(isCacheOnlyResult(await publicGet('/public/summary')), false, '502 re-read is plain'); } finally { h.restore(); }
+  try { assert.equal(isCacheOnlyResult(await publicGet('/public/summary')), true, '502 re-read is cache-only'); } finally { h.restore(); }
 });
 
 test('dependent reads with cacheOnly send cache=only first, use the short timeout and never retry', async () => {
@@ -353,7 +353,7 @@ test('dependent reads with cacheOnly send cache=only first, use the short timeou
     try {
       await assert.rejects(publicGet(path, query, undefined, false, {cacheOnly:true}), e => e.failure === 'unavailable');
       assert.equal(calls(), 1, path); assert.match(h.urls[0], /cache=only$/);
-      assert.ok(h.delays.includes(15000)); assert.ok(!h.delays.includes(135000));
+      assert.ok(h.delays.includes(15000)); assert.ok(!h.delays.includes(50000));
     } finally { h.restore(); }
   }
   const h = harness(); const calls = recorder(h, () => Promise.resolve(Response.json({ok:true})));
@@ -361,4 +361,24 @@ test('dependent reads with cacheOnly send cache=only first, use the short timeou
     await assert.rejects(publicGet('/public/predictions/history', undefined, undefined, false, {cacheOnly:true}), e => e.kind === 'query');
     assert.equal(calls(), 0, 'history has no cache-only path');
   } finally { h.restore(); }
+});
+
+test('idle proof: only the application 503 body is recognised, never a proxy page or another JSON body', async () => {
+  const cases = [
+    [Response.json({detail:'Current scoring summary temporarily unavailable'}, {status:503}), true],
+    [Response.json({detail:'Public data temporarily unavailable'}, {status:503}), true],
+    [Response.json({detail:'Current scoring summary temporarily unavailable'}, {status:503, headers:{'Retry-After':'20'}}), true],
+    [new Response('<html>Service Unavailable</html>', {status:503, headers:{'content-type':'text/html'}}), false],
+    [Response.json({detail:'Service Unavailable'}, {status:503}), false],
+    [Response.json({detail:'Current scoring summary temporarily unavailable', extra:1}, {status:503}), false],
+    [new Response('x'.repeat(5000), {status:503, headers:{'content-type':'application/json'}}), false],
+    [Response.json({detail:'Current scoring summary temporarily unavailable'}, {status:502}), false],
+  ];
+  for (const [response, expected] of cases) {
+    const h = harness(); recorder(h, () => Promise.resolve(response));
+    try {
+      await assert.rejects(publicGet('/public/summary', undefined, undefined, false, {cacheOnly:true}),
+        e => e instanceof PublicApiError && e.appUnavailable === expected);
+    } finally { h.restore(); }
+  }
 });

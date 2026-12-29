@@ -4,6 +4,8 @@ import { Activity, Gauge, ArrowRight, PieChart } from 'lucide-react';
 import { Translations, Language } from '../i18n/translations';
 
 interface ProbabilityVisualizationsProps {
+  /** Data older than 24 h (any origin) on screen: no wording may call them current. */
+  historical?: boolean;
   predictions: CurrentPrediction[];
   networkSummary?: any;
   threshold: number;
@@ -19,6 +21,7 @@ export const ProbabilityVisualizations: React.FC<ProbabilityVisualizationsProps>
   onSelectLine,
   t,
   language,
+  historical = false,
 }) => {
   // 1. Critical lines (Ranked by major delay rate)
   const criticalLines = useMemo<Array<{route:string;mode:string;total:number;major:number;rate:number}>>(() => {
@@ -136,7 +139,7 @@ export const ProbabilityVisualizations: React.FC<ProbabilityVisualizationsProps>
               <span className="text-[11px] font-mono text-[#6B7280]">n={(networkSummary?.scored_count ?? predictions.length)}</span>
             </div>
             <p className="text-xs text-[#6B7280] mb-4">
-              {t.visualizations.tripStatusSubtitle}
+              {historical ? (language === 'it' ? 'Distribuzione sull’intera popolazione scoring dello snapshot storico.' : 'Distribution over the complete scoring population of the historical snapshot.') : t.visualizations.tripStatusSubtitle}
             </p>
           </div>
 
@@ -252,7 +255,7 @@ export const ProbabilityVisualizations: React.FC<ProbabilityVisualizationsProps>
                 <span>{t.visualizations.delayDistTitle}</span>
               </h3>
               <span className="text-[10px] text-[#6B7280] font-medium">
-                {language === 'it' ? 'Popolazione corrente' : 'Current population'}
+                {historical ? (language === 'it' ? 'Popolazione dello snapshot storico' : 'Historical snapshot population') : (language === 'it' ? 'Popolazione corrente' : 'Current population')}
               </span>
             </div>
             <p className="text-xs text-[#6B7280] mb-4">
