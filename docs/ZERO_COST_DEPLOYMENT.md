@@ -75,12 +75,14 @@ requests, 30/45-second waits and its own 120-second deadline. Health requires
 HTTP 200/status=ok. Readiness requires HTTP 200/status=ready, model_ready=true,
 artifact_integrity=verified, workload_identity_configured=true, database_configured=true,
 prediction_persistence_enabled=true. These flags do not prove source freshness or dependency
-availability. Health retries only 502/503/504/timeout; readiness also waits on an incomplete
-200 response. 401/403 and other nonretryable statuses stop before a write.
+availability. Health retries only 429/502/503/504/timeout; readiness also waits on an incomplete
+200 response. The application never rate-limits GET /health, so a 429 there comes from the
+hosting platform (first seen in Persist run #236, 2026-12-30). 401/403 and other
+nonretryable statuses stop before a write.
 
 POST /predictions/current/persist?limit=100 retries only 503/504 or transport timeout,
-at most twice after 30/60 seconds. Other TLS/DNS/network errors fail rather than retrying a
-write blindly. A timed-out request may already have committed: the existing database unique
+at most twice after 30/60 seconds; 429 is not retried on the write. Other TLS/DNS/network
+errors fail rather than retrying a write blindly. A timed-out request may already have committed: the existing database unique
 constraint makes replay idempotent. A later attempt may read a newer current snapshot;
 this is not exactly-once processing. Zero inserted plus N existing is success. Optional
 history follow-up is disabled by default; its failure cannot repeat a confirmed write.

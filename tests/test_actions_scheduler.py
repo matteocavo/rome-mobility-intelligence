@@ -67,6 +67,46 @@ def test_nonretryable_statuses_fail_immediately(stage, status):
     client.sleep.assert_not_called()
 
 
+def test_warm_up_retries_429_before_any_write():
+    client = client_with(
+        [
+            (429, None),
+            (200, {"status": "ok"}),
+            (429, None),
+            (200, READY),
+            (200, SUMMARY),
+        ]
+    )
+    assert client.run()["retry_count"] == 0
+    assert [c.args[0] for c in client.sleep.call_args_list] == [30, 30]
+    assert sum(c.kwargs.get("method") == "POST" for c in client.request.call_args_list) == 1
+
+
+@pytest.mark.parametrize("stage", ["health", "ready"])
+def test_persistent_429_stays_within_the_wake_budget_and_never_writes(stage):
+    clock = FakeClock()
+    client = Client("https://api.example.org", KEY, clock=clock, sleep=clock.sleep)
+    client.request = Mock(
+        side_effect=lambda path, **kwargs: (
+            (200, {"status": "ok"}) if path == "/health" and stage == "ready" else (429, None)
+        )
+    )
+    with pytest.raises(OrchestrationError, match=stage) as failure:
+        client.run()
+    assert failure.value.status == 429 and failure.value.category == "rate_limited"
+    assert clock.delays == [30, 45, 45, 45] and clock.now <= 240
+    assert not any(c.kwargs.get("method") == "POST" for c in client.request.call_args_list)
+
+
+def test_429_on_the_write_is_not_retried():
+    client = client_with([(200, {"status": "ok"}), (200, READY), (429, None)])
+    with pytest.raises(OrchestrationError, match="persistence") as failure:
+        client.run()
+    assert failure.value.status == 429
+    assert client.request.call_count == 3
+    client.sleep.assert_not_called()
+
+
 @pytest.mark.parametrize("stage", ["health", "ready", "persistence"])
 def test_retry_exhaustion_is_bounded(stage):
     preceding = {

@@ -265,7 +265,8 @@ class Client:
             status, data = self.request(path, timeout=min(15, remaining))
             if status == 200 and predicate(data):
                 return
-            if status not in {0, 502, 503, 504} and not (path == "/ready" and status == 200):
+            # 429 can be transient (run #236, before the app was reached); nothing is written yet.
+            if status not in {0, 429, 502, 503, 504} and not (path == "/ready" and status == 200):
                 self._record_failure(stage, path, status)
                 raise OrchestrationError(stage, path=path, status=status)
             if attempt < len(WARM_DELAYS) - 1 and deadline - self.clock() > delay:
